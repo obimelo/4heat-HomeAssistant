@@ -18,7 +18,7 @@ Each runtime exchange SHALL open an IPv4 TCP connection to the configured host o
 
 ### Requirement: Bulk polling and error fallback
 
-A poll SHALL request `["SEL","0"]`. An empty first token in the bulk reply SHALL fail the poll. If the first token is `ERR`, the poll SHALL perform one additional exchange with `["SEC","3","I30001000000000000","I30002000000000000","I30017000000000000"]` and use the fallback response in place of the bulk response. Normal polling SHALL NOT issue ad hoc reads for individual IDs.
+A bulk poll SHALL request `["SEL","0"]`. An empty first token in the bulk reply SHALL fail the poll. If the first token is `ERR`, the bulk poll SHALL perform one additional exchange with `["SEC","3","I30001000000000000","I30002000000000000","I30017000000000000"]` and use the fallback response in place of the bulk response. It SHALL NOT issue ad hoc reads for individual IDs.
 
 #### Scenario: Module reports an error to the bulk request
 - GIVEN the module replies to the bulk request with an `ERR` first token
@@ -61,9 +61,26 @@ The normal poll interval SHALL be 120 seconds. A poll exception SHALL increase t
 - WHEN a subsequent poll succeeds
 - THEN it resets the failure count, sets a new answer time and resumes the 120-second interval
 
+### Requirement: Independent boiler water polling
+
+State and Combustion Power SHALL use the normal two-minute bulk poll in all modes. Boiler water SHALL use that poll while the reported mode is `OFF` or unknown. In a reported non-`OFF` mode it SHALL use an independent 20-second poll with a read-only `["SEL","0"]` request. It SHALL publish only the Boiler water reading and SHALL NOT change bulk data, control readbacks, or the bulk interval. It SHALL skip an exchange when the shared lock is held. If a read fails, it SHALL fall back to normal bulk data if available and retry after 20 seconds while fast polling is active.
+
+#### Scenario: Boiler water read fails while the stove is on
+- GIVEN the normal poll reports a known non-`OFF` mode
+- WHEN the independent Boiler water read times out
+- THEN the sensor falls back to the normal bulk reading and retries after 20 seconds
+- WHEN the normal poll reports `OFF`
+- THEN the independent poll stops and the sensor uses the normal two-minute bulk poll
+
+#### Scenario: The fast snapshot includes additional readings
+- GIVEN the bulk snapshot contains boiler water at 60 °C and a boiler target of 70 °C
+- WHEN the fast snapshot returns boiler water at 61 °C and a target of 75 °C
+- THEN Boiler water shows 61 °C at its publication slot and the target remains 70 °C
+- AND the bulk snapshot and its normal two-minute interval are unchanged
+
 ### Requirement: Poll and command coordination
 
-Runtime polls and commands for the same coordinator SHALL use one shared exchange lock. A command SHALL wait for the lock; a poll that starts while the lock is held SHALL return the last successful snapshot without starting a new exchange or counting a poll failure. If there is no cached successful snapshot in that case, it SHALL report an update failure instead. A failure to exchange a command SHALL be logged and reported as an unsuccessful send, not counted as a poll failure.
+Runtime polls and commands for the same coordinator SHALL use one shared exchange lock. A command SHALL wait for the lock, and a bulk poll SHALL wait for an independent Boiler water read in progress. A bulk poll starting while a command holds the lock SHALL return the last successful snapshot without starting a new exchange or counting a poll failure. If there is no cached successful snapshot in that case, it SHALL report an update failure instead. A failure to exchange a command SHALL be logged and reported as an unsuccessful send, not counted as a poll failure.
 
 #### Scenario: Refresh requested during a command
 - GIVEN a cached successful snapshot and a command exchange holding the lock

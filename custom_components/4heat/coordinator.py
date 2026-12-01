@@ -35,9 +35,9 @@ from .const import (
     DOMAIN, SOCKET_TIMEOUT, DATA_QUERY, ERROR_QUERY,
     RESULT_ERROR, CONF_MODE, CONF_BOILER_CONTROLS, DEFAULT_BOILER_CONTROLS,
     MODES, MODE_NAMES, MODE_TYPE, ERROR_TYPE,
-    SETPOINT_ID, ROOM_TEMP_ID, BOILER_TARGET_ID, POWER_TYPE,
+    SETPOINT_ID, ROOM_TEMP_ID, BOILER_TARGET_ID, BOILER_WATER_ID, POWER_TYPE,
 )
-from .transport import exchange, reply_tokens
+from .transport import exchange, is_reading_token, reply_tokens
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -64,6 +64,7 @@ class _ControlConfirmation:
 
     value: int
     readback_due: bool = False
+    startup_acknowledged: bool = False
     cancel_callbacks: tuple[Callable[[], None], ...] = ()
 
 
@@ -106,6 +107,7 @@ class FourHeatDataUpdateCoordinator(DataUpdateCoordinator):
         self._host = config[CONF_HOST]
         self._mode = False
         self._lock = asyncio.Lock()
+        self._sensor_poll_in_progress = False
         self._confirm_unsub = None
         self._confirmations: dict[str, _ControlConfirmation] = {}
         self._retired = False
@@ -182,6 +184,46 @@ class FourHeatDataUpdateCoordinator(DataUpdateCoordinator):
         return True
 
     # ------------------------------------------------------------------ polling
+    @property
+    def boiler_water_fast_poll_enabled(self) -> bool:
+        """Use the reported stove mode, not the provisional power or State."""
+        mode, _ = (self.data or {}).get(MODE_TYPE, (None, None))
+        return mode in MODE_NAMES and mode != 0
+
+    async def async_read_boiler_water(self) -> tuple[int, str] | None:
+        """Read only the water temperature from a read-only bulk reply."""
+        if self._retired or not self.boiler_water_fast_poll_enabled or self._lock.locked():
+            return None
+        try:
+            async with self._lock:
+                self._sensor_poll_in_progress = True
+                try:
+                    async with asyncio.timeout(SOCKET_TIMEOUT + 5):
+                        reply = await self.hass.async_add_executor_job(self._exchange, DATA_QUERY)
+                finally:
+                    self._sensor_poll_in_progress = False
+        except (OSError, UnicodeError) as err:
+            raise UpdateFailed(f"Cannot read Boiler water: {err}") from err
+        tokens = reply_tokens(reply)
+        water_tokens = [token for token in tokens if token[1:6] == BOILER_WATER_ID]
+        complete = reply.strip().startswith("[") and reply.rstrip().endswith("]")
+        _LOGGER.debug(
+            "4heat: Boiler water raw tokens: %s (complete frame: %s)",
+            water_tokens, complete,
+        )
+        if not complete or tokens[0] in ("", RESULT_ERROR):
+            raise UpdateFailed("Incomplete or rejected Boiler water reply")
+        readings = [
+            (int(token[7:]), token[0])
+            for token in water_tokens
+            if token[0] in ("I", "J") and is_reading_token(token)
+        ]
+        if not readings or readings[0][0] < 0:
+            raise UpdateFailed("No usable Boiler water reading in the reply")
+        if any(value != readings[0][0] for value, _ in readings):
+            raise UpdateFailed("Conflicting Boiler water readings in the reply")
+        return readings[0]
+
     async def _async_update_data(self) -> dict:
         """Fetch data from 4heat."""
 
@@ -202,7 +244,7 @@ class FourHeatDataUpdateCoordinator(DataUpdateCoordinator):
                         _LOGGER.debug("4heat: cannot parse %s", item)
             return readings
 
-        if self._lock.locked():
+        if self._lock.locked() and not self._sensor_poll_in_progress:
             # A command is being sent: do not open a second connection.
             if self.last_successful_data is None:
                 raise UpdateFailed("4heat exchange already in progress")
@@ -237,6 +279,8 @@ class FourHeatDataUpdateCoordinator(DataUpdateCoordinator):
         self.update_interval = POLL_INTERVAL
         for control_id, pending in list(self._confirmations.items()):
             reading = fresh_readings.get(control_id)
+            if pending.startup_acknowledged and reading is not None and reading[0] in MODE_NAMES:
+                pending.startup_acknowledged = False
             actual = None if reading is None else _reported_control_value(control_id, reading)
             if actual == pending.value:
                 self._finish_control_confirmation(control_id)
@@ -300,6 +344,12 @@ class FourHeatDataUpdateCoordinator(DataUpdateCoordinator):
         pending = self._confirmations.get(control_id)
         return pending.value if pending is not None else None
 
+    @property
+    def startup_acknowledged(self) -> bool:
+        """Whether the State sensor should show Check Up until a fresh report."""
+        pending = self._confirmations.get(MODE_TYPE)
+        return pending is not None and pending.startup_acknowledged
+
     def _assume_control_value(self, control_id: str, value: int) -> _ControlConfirmation:
         """Publish the requested control state separately from the reported snapshot."""
         self._finish_control_confirmation(control_id)
@@ -355,7 +405,10 @@ class FourHeatDataUpdateCoordinator(DataUpdateCoordinator):
     # ------------------------------------------------------------------ commands
     async def async_turn_on(self) -> bool:
         async with self._lock:
-            return await self._async_send_control_locked(self._on_cmd, "ON", MODE_TYPE, 1)
+            mode = (self.data or {}).get(MODE_TYPE)
+            return await self._async_send_control_locked(
+                self._on_cmd, "ON", MODE_TYPE, 1, starting_from_off=mode is not None and mode[0] == 0,
+            )
 
     async def async_turn_off(self) -> bool:
         async with self._lock:
@@ -369,6 +422,7 @@ class FourHeatDataUpdateCoordinator(DataUpdateCoordinator):
 
     async def _async_send_control_locked(
         self, payload: bytes, label: str, control_id: str, value: int,
+        *, starting_from_off: bool = False,
     ) -> bool:
         if self._retired:
             raise HomeAssistantError("The 4Heat connection is no longer active.")
@@ -381,7 +435,11 @@ class FourHeatDataUpdateCoordinator(DataUpdateCoordinator):
             return True
         pending = self._assume_control_value(control_id, value)
         try:
-            return await self._send_locked(payload, label, check_reply=True)
+            ok = await self._send_locked(payload, label, check_reply=True)
+            if ok and starting_from_off and not self._retired:
+                pending.startup_acknowledged = True
+                self.async_update_listeners()
+            return ok
         finally:
             if not self._retired:
                 self._schedule_control_readback(control_id, pending)
@@ -394,6 +452,14 @@ class FourHeatDataUpdateCoordinator(DataUpdateCoordinator):
             self.async_set_updated_data(self.data)
         self._schedule_confirm()
         return ok
+
+    @property
+    def boiler_target_value(self) -> int | None:
+        """Return the provisional or reported boiler target for the dial."""
+        if (assumed := self.assumed_control_value(BOILER_TARGET_ID)) is not None:
+            return assumed
+        reading = (self.data or {}).get(BOILER_TARGET_ID)
+        return reading[0] if reading is not None else None
 
     @property
     def boiler_target_range(self) -> tuple[int, int] | None:

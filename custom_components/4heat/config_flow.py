@@ -36,6 +36,7 @@ class FourHeatConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     """4Heat config flow."""
 
     VERSION = 1
+    MINOR_VERSION = 2
 
     @staticmethod
     @callback

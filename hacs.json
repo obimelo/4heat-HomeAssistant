@@ -2,6 +2,6 @@
   "name": "4heat stove",
   "content_in_root": false,
   "render_readme": true,
-  "domains": ["sensor", "switch", "number", "select"],
+  "domains": ["sensor", "switch", "select", "water_heater"],
   "homeassistant": "2025.1"
 }

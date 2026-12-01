@@ -10,6 +10,7 @@ from homeassistant.const import (
     CONF_MONITORED_CONDITIONS,
 )
 import homeassistant.helpers.config_validation as cv
+from homeassistant.helpers import entity_registry as er
 
 from homeassistant.exceptions import ConfigEntryNotReady, ServiceValidationError
 
@@ -23,7 +24,7 @@ from .coordinator import FourHeatDataUpdateCoordinator
 
 _LOGGER = logging.getLogger(__name__)
 _BASE_PLATFORMS = ("sensor", "switch")
-_BOILER_PLATFORMS = ("number", "select")
+_BOILER_PLATFORMS = ("select", "water_heater")
 
 CONFIG_SCHEMA = vol.Schema(
     {
@@ -52,6 +53,19 @@ async def async_setup(hass, config):
             DOMAIN, context={"source": SOURCE_IMPORT}, data=dict(config[DOMAIN])
         )
     )
+    return True
+
+
+async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    """Remove the retired number slider without touching the boiler target sensor."""
+    if entry.version != 1:
+        return False
+    if entry.minor_version < 2:
+        registry = er.async_get(hass)
+        slider_id = registry.async_get_entity_id("number", DOMAIN, f"{entry.entry_id}_boiler_target")
+        if slider_id is not None and registry.async_get(slider_id).config_entry_id == entry.entry_id:
+            registry.async_remove(slider_id)
+        hass.config_entries.async_update_entry(entry, minor_version=2)
     return True
 
 

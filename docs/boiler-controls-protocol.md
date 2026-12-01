@@ -17,7 +17,7 @@ Both writes use `["SEC","1","B<id><12-digit value>"]`. Neither sends a power-on 
 
 For either register on an opted-in entry, `4heat.set_value` follows the same checks as the native control. It requires an explicit whole numeric value (a number, numeric text, or a reference to a numeric entity state). A power value of `7` is accepted from existing automations but sent as `6`. Other entries and registers retain the generic service's original behavior.
 
-No ad hoc register queries are needed. Polling uses the existing bulk query and its fixed error fallback. An empty response, `ERR`, or transport error is logged but does not determine whether a setting was applied. A successful acknowledgment is also not proof.
+Control readbacks use the bulk query and its fixed error fallback. In a reported non-`OFF` mode, Boiler water independently reads `["SEL","0"]` every 20 seconds and uses only `30017`. It uses the normal two-minute poll when the stove is `OFF` or its mode is unknown. State and Combustion Power always use the normal poll. The independent read does not verify controls or replace the normal bulk poll. An empty response, `ERR`, or transport error is logged but does not determine whether a setting was applied. A successful acknowledgment is also not proof.
 
 The requested value is shown on the native control but kept separate from
 the coordinator's reported readings. Unless a matching poll arrives sooner,

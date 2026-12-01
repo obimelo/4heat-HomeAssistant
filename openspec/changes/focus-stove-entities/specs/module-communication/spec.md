@@ -24,6 +24,12 @@ After a native control send attempt, its requested value SHALL remain provisiona
 - THEN the delayed refresh is still requested without an immediate failure notification
 - AND a matching fresh readback produces no failure notification
 
+#### Scenario: Power ON is acknowledged while the stove is off
+- GIVEN the last reported State is `OFF`
+- WHEN the stove acknowledges Power ON
+- THEN the State sensor immediately shows `Check Up` without changing the reported snapshot
+- AND the next valid State report supersedes it, or it expires with the pending command
+
 #### Scenario: Combustion power is confirmed before the scheduled check
 - GIVEN a combustion power request and a scheduled verification check
 - WHEN a fresh poll reports the requested power setting

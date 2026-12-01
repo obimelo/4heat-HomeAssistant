@@ -64,7 +64,7 @@ async def test_reload_and_unload_are_entry_scoped(tmp_path):
     assert [call.args for call in exchange.call_args_list] == [(const.DATA_QUERY,)] * 2
 
     forwarded = hass.config_entries.async_forward_entry_setups.await_args_list
-    assert tuple(forwarded[0].args[1]) == ("sensor", "switch", "number", "select")
+    assert tuple(forwarded[0].args[1]) == ("sensor", "switch", "select", "water_heater")
     assert tuple(forwarded[1].args[1]) == ("sensor", "switch")
     entries = hass.data[const.DOMAIN]
     old = entries[old_entry.entry_id][const.DATA_COORDINATOR]
@@ -78,7 +78,9 @@ async def test_reload_and_unload_are_entry_scoped(tmp_path):
     await update(hass, old_entry)
     hass.config_entries.async_reload.assert_awaited_once_with(old_entry.entry_id)
     assert await integration.async_unload_entry(hass, old_entry)
-    assert "number" in hass.config_entries.async_unload_platforms.await_args.args[1]
+    assert tuple(hass.config_entries.async_unload_platforms.await_args.args[1]) == (
+        "sensor", "switch", "select", "water_heater",
+    )
     cancel_confirmation.assert_called_once_with()
     assert old._confirm_unsub is None
 

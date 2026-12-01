@@ -49,9 +49,10 @@ ERROR_TYPE = "30002"
 POWER_TYPE = "20364"
 COMBUSTION_POWER_LABEL = "Combustion Power"
 BOILER_TARGET_ID = "20199"
+BOILER_WATER_ID = "30017"
 ALTERNATE_BOILER_TARGET_ID = "20180"
 EXPOSED_SENSOR_IDS = frozenset({
-    MODE_TYPE, ERROR_TYPE, "30005", POWER_TYPE, "30017", "30020",
+    MODE_TYPE, ERROR_TYPE, "30005", POWER_TYPE, BOILER_WATER_ID, "30020",
     BOILER_TARGET_ID, ALTERNATE_BOILER_TARGET_ID,
 })
 
@@ -69,7 +70,7 @@ SENSOR_TYPES = {
     "30011": ["Combustion power", None, ""],
     "30012": ["Puffer temperature", UnitOfTemperature.CELSIUS, ""],
     "30015": ["UN 30015", None, ""],
-    "30017": ["Boiler water", UnitOfTemperature.CELSIUS, ""],
+    BOILER_WATER_ID: ["Boiler water", UnitOfTemperature.CELSIUS, ""],
     "30020": ["Water pressure", UnitOfPressure.MBAR, ""],
     "30025": ["Comb.FanRealSpeed", None, ""],
     "30026": ["Airstream", UnitOfVolumeFlowRate.CUBIC_METERS_PER_HOUR, ""],

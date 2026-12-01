@@ -4,7 +4,7 @@
 
 ### Requirement: Entry readiness and platform forwarding
 
-For each entry the integration SHALL create and refresh its coordinator before forwarding entity setup. An unsuccessful first refresh SHALL raise `ConfigEntryNotReady`. On success it SHALL publish the coordinator, register `4heat.set_value`, and forward `sensor` and `switch`. It SHALL forward `number` and `select` only when the boiler compatibility option is enabled. It SHALL NOT forward `climate`.
+For each entry the integration SHALL create and refresh its coordinator before forwarding entity setup. An unsuccessful first refresh SHALL raise `ConfigEntryNotReady`. On success it SHALL publish the coordinator, register `4heat.set_value`, and forward `sensor` and `switch`. It SHALL forward `select` and `water_heater` only when the boiler compatibility option is enabled. It SHALL NOT forward `climate` or `number`.
 
 #### Scenario: Initial runtime poll fails
 - GIVEN a saved entry exists but the module cannot be reached at startup
@@ -15,7 +15,7 @@ For each entry the integration SHALL create and refresh its coordinator before f
 - GIVEN a saved entry and a module that responds to polling
 - WHEN entry setup completes
 - THEN Home Assistant sets up sensor and switch against the same coordinator
-- AND it sets up number and select for that entry unless the boiler option is disabled
+- AND it sets up select and water heater for that entry unless the boiler option is disabled
 - AND it does not start the climate platform
 
 ### Requirement: Per-entry boiler compatibility option

@@ -1,6 +1,7 @@
 """Verify coordinator behavior with synthetic TCP replies only."""
 
 import asyncio
+from datetime import timedelta
 from importlib import import_module
 from unittest.mock import AsyncMock, Mock
 
@@ -14,7 +15,7 @@ const = import_module("custom_components.4heat.const")
 coordinator_module = import_module("custom_components.4heat.coordinator")
 climate = import_module("custom_components.4heat.climate")
 switch = import_module("custom_components.4heat.switch")
-number = import_module("custom_components.4heat.number")
+water_heater = import_module("custom_components.4heat.water_heater")
 select = import_module("custom_components.4heat.select")
 sensor = import_module("custom_components.4heat.sensor")
 
@@ -54,6 +55,121 @@ async def test_latest_reply_is_separate_from_merged_data(coordinator, monkeypatc
     assert coordinator._fresh_readings == {}
     assert coordinator.data["30001"] == [0, "I"]
     assert coordinator.data["20199"] == [70, "B"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("initial_state", "reply", "expected"),
+    [(0, '["SEC","0"]', "Check Up"), (0, '["ERR"]', "OFF"), (5, '["SEC","0"]', "Run")],
+)
+async def test_state_shows_check_up_only_after_acknowledged_start_from_off(
+    coordinator, monkeypatch, initial_state, reply, expected,
+):
+    state = sensor.FourHeatDevice(coordinator, const.MODE_TYPE, "My stove")
+    power = switch.FourHeatSwitch(coordinator, const.MODE_TYPE, "My stove")
+    reported = []
+    unsub = coordinator.async_add_listener(lambda: reported.append(state.native_value))
+    exchange = Mock(side_effect=[
+        f'["SEC","1","I300010000000000{initial_state:02d}"]',
+        reply,
+        '["SEC","1","I30001000000000002"]',
+    ])
+    monkeypatch.setattr(coordinator, "_exchange", exchange)
+    try:
+        await coordinator.async_refresh()
+        before = state.native_value
+        reported.clear()
+        await power.async_turn_on()
+        assert reported == ([before, expected] if expected == "Check Up" else [before])
+        assert state.native_value == expected
+        assert coordinator.data[const.MODE_TYPE] == [initial_state, "I"]
+        await coordinator.async_refresh()
+        assert state.native_value == "Ignition"
+        assert not coordinator.startup_acknowledged
+    finally:
+        unsub()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("reply", "error"),
+    [
+        ('["SEC","1","J30017000000000059', "Incomplete"),
+        ('["SEC","2","I30017000000000059","J30017000000000063"]', "Conflicting"),
+    ],
+)
+async def test_fast_boiler_water_rejects_unreliable_replies(coordinator, monkeypatch, reply, error):
+    coordinator.async_set_updated_data({const.MODE_TYPE: [5, "J"]})
+    monkeypatch.setattr(coordinator, "_exchange", Mock(return_value=reply))
+    with pytest.raises(coordinator_module.UpdateFailed, match=error):
+        await coordinator.async_read_boiler_water()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("marker", ["I", "J"])
+async def test_boiler_water_polls_independently_and_retries(coordinator, monkeypatch, caplog, marker):
+    caplog.set_level("DEBUG", logger=coordinator_module.__name__)
+    exchange = Mock(side_effect=[
+        f'["SEC","4","{marker}30001000000000000","{marker}30017000000000060","B20364000000000003","B20199000000000070"]',
+        f'["SEC","1","{marker}30001000000000005"]',
+        f'["SEC","3","{marker}30001000000000000","{marker}30017000000000062","B20364000000000005"]',
+        TimeoutError("timed out"),
+        '["SEC","1","B20364000000000005"]',
+        f'["SEC","3","{marker}30001000000000000","{marker}30017000000000065","B20364000000000001"]',
+        f'["SEC","3","{marker}30001000000000005","{marker}30017000000000066","B20364000000000004"]',
+        f'["SEC","2","{marker}30001000000000000","{marker}30017000000000067"]',
+        f'["SEC","1","{marker}30001000000000005"]',
+    ])
+    monkeypatch.setattr(coordinator, "_exchange", exchange)
+    water = sensor.FourHeatBoilerWater(coordinator, const.BOILER_WATER_ID, "My stove")
+    power = sensor.FourHeatDevice(coordinator, const.POWER_TYPE, "My stove")
+    state = sensor.FourHeatDevice(coordinator, const.MODE_TYPE, "My stove")
+    monkeypatch.setattr(water, "async_write_ha_state", Mock())
+    fast = water._water_coordinator
+    await coordinator.async_refresh()
+    await water.async_added_to_hass()
+    try:
+        assert fast._unsub_refresh is None
+        assert await coordinator.async_read_boiler_water() is None
+        assert exchange.call_count == 1
+        assert water.native_value == 60
+        await coordinator.async_refresh()
+        assert fast._unsub_refresh is not None
+        assert fast.update_interval == timedelta(seconds=20)
+        assert water.native_value == 60
+        await fast.async_refresh()
+        assert f"raw tokens: ['{marker}30017000000000062']" in caplog.text
+        assert (water.native_value, power.native_value, state.native_value) == (62, "P3", "Run")
+        assert coordinator.data[const.BOILER_WATER_ID] == [60, marker]
+        assert coordinator.data[const.BOILER_TARGET_ID] == [70, "B"]
+
+        async with coordinator._lock:
+            await fast.async_refresh()
+        assert exchange.call_count == 3
+        for _ in range(2):
+            await fast.async_refresh()
+            assert not fast.last_update_success
+            assert fast.update_interval == timedelta(seconds=20)
+            assert fast._unsub_refresh is not None
+            assert water.native_value == 60
+            assert coordinator.failures == 0
+
+        await fast.async_refresh()
+        assert (water.native_value, power.native_value, state.native_value) == (65, "P3", "Run")
+        await coordinator.async_refresh()
+        assert (power.native_value, state.native_value) == ("P4", "Run")
+        assert coordinator.update_interval == timedelta(minutes=2)
+        await coordinator.async_refresh()
+        assert fast._unsub_refresh is None
+        assert water.native_value == 67
+        assert await coordinator.async_read_boiler_water() is None
+        await coordinator.async_refresh()
+        assert fast._unsub_refresh is not None
+        assert water.native_value == 67  # Don't reuse the previous run's fast reading.
+        assert [call.args[0] for call in exchange.call_args_list] == [const.DATA_QUERY] * 9
+    finally:
+        water._call_on_remove_callbacks()
+        await fast.async_shutdown()
 
 
 @pytest.mark.asyncio
@@ -297,7 +413,7 @@ async def test_new_power_request_replaces_pending_feedback_and_unload_stops_chec
 @pytest.mark.parametrize(
     "action,args,assumed,frame,before,after",
     [
-        ("async_set_native_value", (70,), 70, b'["SEC","1","B20199000000000070"]',
+        ("async_set_temperature", (), 70, b'["SEC","1","B20199000000000070"]',
          "B20199000000000063", "B20199000000000070"),
         ("async_turn_on", (), True, const.ON_CMD,
          "I30001000000000000", "I30001000000000002"),
@@ -319,10 +435,13 @@ async def test_other_controls_confirm_only_from_fresh_readings(
         entity = switch.FourHeatSwitch(coordinator, reading_id, "Test stove")
         attribute = "is_on"
     else:
-        entity = number.FourHeatBoilerTarget(coordinator, "Test stove")
-        attribute = "native_value"
+        entity = water_heater.FourHeatBoilerDial(coordinator, "Test stove")
+        attribute = "native_target_temperature"
     assert getattr(entity, attribute) != assumed
-    await getattr(entity, action)(*args)
+    if action == "async_set_temperature":
+        await entity.async_set_temperature(temperature=assumed)
+    else:
+        await getattr(entity, action)(*args)
     assert getattr(entity, attribute) == assumed
     create.assert_not_called()
     assert coordinator.data[reading_id][0] == int(before[7:])

@@ -1,23 +1,26 @@
-"""Verify native Home Assistant number and select behavior."""
+"""Verify native Home Assistant boiler dial and selector behavior."""
 
 from importlib import import_module
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-from homeassistant.components.number import NumberMode
+from homeassistant.components.water_heater import WaterHeaterEntityFeature
 from homeassistant.config_entries import ConfigEntries
-from homeassistant.const import CONF_HOST, CONF_MONITORED_CONDITIONS, UnitOfTemperature
+from homeassistant.const import ATTR_TEMPERATURE, CONF_HOST, CONF_MONITORED_CONDITIONS, STATE_OFF, UnitOfTemperature
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import device_registry as dr, entity_registry as er
+from homeassistant.util.unit_conversion import TemperatureConverter
+from homeassistant.util.unit_system import US_CUSTOMARY_SYSTEM
 import pytest
 
 const = import_module("custom_components.4heat.const")
 coordinator_module = import_module("custom_components.4heat.coordinator")
-number = import_module("custom_components.4heat.number")
+integration = import_module("custom_components.4heat")
 select = import_module("custom_components.4heat.select")
 sensor = import_module("custom_components.4heat.sensor")
 switch = import_module("custom_components.4heat.switch")
+water_heater = import_module("custom_components.4heat.water_heater")
 
 
 async def load_registries(hass):
@@ -138,33 +141,30 @@ async def test_controls_use_reported_values_and_user_facing_names(tmp_path, monk
     ])
     monkeypatch.setattr(instance, "_exchange", exchange)
     added = []
-    await number.async_setup_entry(hass, entry, added.extend)
+    await water_heater.async_setup_entry(hass, entry, added.extend)
     await select.async_setup_entry(hass, entry, added.extend)
     target, power = added
+    target.hass = hass
 
     try:
         assert target.name == "My stove Boiler Target"
         assert power.name == "My stove Combustion Power"
-        assert target.unique_id == "configured-stove_boiler_target"
         assert power.unique_id == "configured-stove_combustion_power"
-        assert target.native_unit_of_measurement == UnitOfTemperature.CELSIUS
-        assert target.native_step == 1
-        assert target.mode == NumberMode.SLIDER
         assert power.options == ["Auto", "P5", "P4", "P3", "P2", "P1"]
         expected_device = sensor.FourHeatDevice(instance, const.MODE_TYPE, entry.title).device_info
         assert target.device_info == power.device_info == expected_device
         assert not target.extra_state_attributes and not power.extra_state_attributes
 
         await instance.async_refresh()
-        assert target.available and target.native_value is None
-        assert (target.native_min_value, target.native_max_value) == (60, 80)
+        assert target.available and target.native_target_temperature is None
+        assert (target.min_temp, target.max_temp) == (60, 80)
         assert not power.available
-        await target.async_set_native_value(70)
-        assert target.native_value == 70
+        await target.async_set_temperature(temperature=70)
+        assert target.native_target_temperature == 70
         assert const.BOILER_TARGET_ID not in instance.data
 
         await instance.async_refresh()
-        assert target.native_value == 70 and target.native_max_value == 75
+        assert target.native_target_temperature == 70 and target.max_temp == 75
         assert power.available and power.current_option == "P2"
         with pytest.raises(ServiceValidationError, match="Choose combustion power"):
             await power.async_select_option("P6")
@@ -174,11 +174,74 @@ async def test_controls_use_reported_values_and_user_facing_names(tmp_path, monk
 
         await instance.async_refresh()
         assert power.current_option == "Auto"
-        assert target.native_value == 70 and not target.available
+        assert target.native_target_temperature == 70 and not target.available
         await instance.async_refresh()
         assert not power.available
         assert power.current_option == "Auto"
         assert exchange.call_count == 6
+    finally:
+        await instance.async_shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fahrenheit", [False, True])
+async def test_boiler_dial_shows_water_and_sets_only_the_boiler_target_while_off(
+    tmp_path, monkeypatch, fahrenheit,
+):
+    hass = HomeAssistant(str(tmp_path))
+    if fahrenheit:
+        hass.config.units = US_CUSTOMARY_SYSTEM
+    display_unit = hass.config.units.temperature_unit
+
+    def display(value):
+        return round(TemperatureConverter.convert(value, UnitOfTemperature.CELSIUS, display_unit), 1)
+
+    instance = coordinator_module.FourHeatDataUpdateCoordinator(
+        hass, config={CONF_HOST: "simulated.invalid"}, options={}, id="dial-stove",
+    )
+    hass.data[const.DOMAIN] = {instance.stove_id: {const.DATA_COORDINATOR: instance}}
+    entry = SimpleNamespace(entry_id=instance.stove_id, title="My stove")
+    exchange = Mock(side_effect=[
+        '["SEC","4","I30001000000000000","I30017000000000061","B20199000000000063","B20206000000000075"]',
+        '["SEC","0"]',
+        '["SEC","3","I30001000000000000","I30017000000000062","B20199000000000070"]',
+    ])
+    monkeypatch.setattr(instance, "_exchange", exchange)
+    added = []
+    await water_heater.async_setup_entry(hass, entry, added.extend)
+    dial, = added
+    dial.hass = hass
+
+    try:
+        await instance.async_refresh()
+        assert dial.name == "My stove Boiler Target"
+        assert dial.unique_id == "dial-stove_boiler_dial"
+        assert dial.device_info == instance.stove_device_info(entry.title)
+        assert dial.supported_features == WaterHeaterEntityFeature.TARGET_TEMPERATURE
+        assert dial.available and dial.state == STATE_OFF
+        assert (dial.capability_attributes["min_temp"], dial.capability_attributes["max_temp"]) == (
+            display(60), display(75),
+        )
+        assert dial.capability_attributes["target_temp_step"] == (1.8 if fahrenheit else 1)
+        assert dial.state_attributes["current_temperature"] == display(61)
+        assert dial.state_attributes["temperature"] == display(63)
+        for invalid in (75.5, 76, 59):
+            with pytest.raises(ServiceValidationError):
+                await dial.async_set_temperature(**{ATTR_TEMPERATURE: invalid})
+        # The frontend can select 158.4 °F; Core converts it before calling the entity.
+        requested = TemperatureConverter.convert(
+            158.4, display_unit, UnitOfTemperature.CELSIUS,
+        ) if fahrenheit else 70
+        await dial.async_set_temperature(**{ATTR_TEMPERATURE: requested})
+        assert dial.state_attributes["temperature"] == display(70)
+        assert instance.data[const.BOILER_TARGET_ID] == [63, "B"]
+        await instance.async_refresh()
+        assert instance.data[const.BOILER_TARGET_ID] == [70, "B"]
+        assert dial.state_attributes["current_temperature"] == display(62)
+        assert dial.state == STATE_OFF
+        assert [call.args[0] for call in exchange.call_args_list] == [
+            const.DATA_QUERY, b'["SEC","1","B20199000000000070"]', const.DATA_QUERY,
+        ]
     finally:
         await instance.async_shutdown()
 
@@ -194,8 +257,45 @@ async def test_disabled_platforms_add_no_entities(tmp_path):
     entry = SimpleNamespace(entry_id=instance.stove_id, title="Legacy stove")
     add_entities = Mock()
     try:
-        await number.async_setup_entry(hass, entry, add_entities)
         await select.async_setup_entry(hass, entry, add_entities)
+        await water_heater.async_setup_entry(hass, entry, add_entities)
         add_entities.assert_not_called()
     finally:
         await instance.async_shutdown()
+
+
+@pytest.mark.asyncio
+async def test_upgrade_removes_only_the_entries_retired_number(tmp_path):
+    hass = HomeAssistant(str(tmp_path))
+    await load_registries(hass)
+    entry = SimpleNamespace(
+        entry_id="upgrading", version=1, minor_version=1,
+        pref_disable_new_entities=False, disabled_by=None,
+    )
+    other = SimpleNamespace(entry_id="other", pref_disable_new_entities=False, disabled_by=None)
+
+    def update_entry(config_entry, **changes):
+        for key, value in changes.items():
+            setattr(config_entry, key, value)
+
+    hass.config_entries = SimpleNamespace(
+        async_get_entry={entry.entry_id: entry, other.entry_id: other}.get,
+        async_update_entry=Mock(side_effect=update_entry),
+    )
+    registry = er.async_get(hass)
+    retired = registry.async_get_or_create(
+        "number", const.DOMAIN, "upgrading_boiler_target",
+        config_entry=entry, suggested_object_id="renamed_slider",
+        disabled_by=er.RegistryEntryDisabler.USER,
+    )
+    keep = [
+        registry.async_get_or_create("sensor", const.DOMAIN, "My stove_20199", config_entry=entry),
+        registry.async_get_or_create("water_heater", const.DOMAIN, "upgrading_boiler_dial", config_entry=entry),
+        registry.async_get_or_create("number", const.DOMAIN, "other_boiler_target", config_entry=other),
+    ]
+    assert await integration.async_migrate_entry(hass, entry)
+    assert entry.minor_version == 2
+    assert registry.async_get(retired.entity_id) is None
+    assert [registry.async_get(item.entity_id) for item in keep] == keep
+    assert await integration.async_migrate_entry(hass, entry)
+    hass.config_entries.async_update_entry.assert_called_once_with(entry, minor_version=2)

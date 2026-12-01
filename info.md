@@ -16,7 +16,7 @@ Search for 4Heat
 ### Configuration
 
 Configure the integration in the Home Assistant UI. For the supported stove
-readings and optional boiler slider and power selector, see the [README](README.md).
+readings and optional boiler dial and power selector, see the [README](README.md).
 
 BETA * BETA * BETA - Not finished yet - BETA * BETA * BETA
 
