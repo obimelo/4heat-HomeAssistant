@@ -61,7 +61,9 @@ async def test_reload_and_unload_are_entry_scoped(tmp_path):
                       return_value='["SEC","1","B20364000000000003"]') as exchange:
         assert await integration.async_setup_entry(hass, old_entry)
         assert await integration.async_setup_entry(hass, other_entry)
-    assert [call.args for call in exchange.call_args_list] == [(const.DATA_QUERY,)] * 2
+    assert [call.args for call in exchange.call_args_list] == [
+        (const.DATA_QUERY, const.POLL_EXCHANGE_TIMEOUT),
+    ] * 2
 
     forwarded = hass.config_entries.async_forward_entry_setups.await_args_list
     assert tuple(forwarded[0].args[1]) == ("sensor", "switch", "select", "water_heater")
@@ -112,7 +114,7 @@ async def test_guarded_service_and_legacy_routes_coexist(tmp_path):
     legacy = _entry("legacy", enabled=False)
     frame_log = []
 
-    def exchange(coordinator, payload):
+    def exchange(coordinator, payload, exchange_timeout=None):
         frame_log.append((coordinator.stove_id, payload))
         if payload == const.DATA_QUERY:
             return '["SEC","4","B20364000000000006","B20199000000000070","B20206000000000075","J30138000000000020"]'

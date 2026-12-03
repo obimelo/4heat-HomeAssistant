@@ -2,12 +2,15 @@
 
 import logging
 from datetime import timedelta
+from time import monotonic
 
 from homeassistant.components.sensor import SensorEntity
 from homeassistant.const import CONF_MONITORED_CONDITIONS
 from homeassistant.core import callback
 from homeassistant.helpers import entity_registry as er
-from homeassistant.helpers.update_coordinator import CoordinatorEntity, DataUpdateCoordinator
+from homeassistant.helpers.update_coordinator import (
+    CoordinatorEntity, DataUpdateCoordinator, UpdateFailed,
+)
 
 from .boiler import combustion_power_option
 from .const import (
@@ -21,7 +24,9 @@ from .coordinator import FourHeatDataUpdateCoordinator
 
 _LOGGER = logging.getLogger(__name__)
 _SETTING_SENSOR_IDS = {POWER_TYPE, BOILER_TARGET_ID, ALTERNATE_BOILER_TARGET_ID}
-_BOILER_WATER_INTERVAL = timedelta(seconds=20)
+_BOILER_WATER_INTERVAL = timedelta(seconds=30)
+_BOILER_WATER_RETRY_INTERVAL = 10
+_BOILER_WATER_RETRY_WINDOW = 120
 
 
 async def async_setup_entry(hass, entry, async_add_entities):
@@ -161,9 +166,46 @@ class FourHeatBoilerWater(FourHeatDevice):
         self._water_coordinator = DataUpdateCoordinator(
             coordinator.hass, _LOGGER, config_entry=coordinator.config_entry,
             name="4heat Boiler water", update_interval=_BOILER_WATER_INTERVAL,
-            update_method=coordinator.async_read_boiler_water,
+            update_method=self._async_read_water,
         )
+        self._retry_deadline: float | None = None
         self._unsub_fast_poll = None
+
+    async def _async_read_water(self) -> tuple[int, str] | None:
+        subscription = self._unsub_fast_poll
+        if subscription is None:
+            return None
+
+        deadline = self._retry_deadline
+        recovering = deadline is not None and monotonic() >= deadline
+        try:
+            reading = await self.coordinator.async_read_boiler_water(
+                wait_for_lock=recovering,
+            )
+        except UpdateFailed:
+            if subscription is not self._unsub_fast_poll:
+                return None
+            now = monotonic()
+            if deadline is None or recovering:
+                deadline = now + _BOILER_WATER_RETRY_WINDOW
+                self._retry_deadline = deadline
+            self._schedule_water_retry(deadline - now)
+            raise
+
+        if subscription is not self._unsub_fast_poll:
+            return None
+        if reading is not None:
+            self._retry_deadline = None
+            self._water_coordinator.update_interval = _BOILER_WATER_INTERVAL
+        elif deadline is not None:
+            self._schedule_water_retry(deadline - monotonic())
+        return reading
+
+    def _schedule_water_retry(self, remaining: float) -> None:
+        # Home Assistant aligns poll timers to whole seconds plus jitter.
+        # A positive minimum prevents an immediate reschedule loop.
+        delay = max(1, min(_BOILER_WATER_RETRY_INTERVAL, remaining))
+        self._water_coordinator.update_interval = timedelta(seconds=delay)
 
     async def async_added_to_hass(self):
         await super().async_added_to_hass()
@@ -189,6 +231,8 @@ class FourHeatBoilerWater(FourHeatDevice):
         if self._unsub_fast_poll is not None:
             self._unsub_fast_poll()
             self._unsub_fast_poll = None
+            self._retry_deadline = None
+            self._water_coordinator.update_interval = _BOILER_WATER_INTERVAL
             self._water_coordinator.async_set_updated_data(None)
 
     @property

@@ -53,7 +53,7 @@ async def test_socket_failure_is_translated_and_connection_is_closed(tmp_path, m
         socket.connect.side_effect = failure
     else:
         socket.recv.return_value = failure
-    monkeypatch.setattr(transport.socket, "socket", factory)
+    monkeypatch.setattr(transport, "socket", Mock(wraps=transport.socket, socket=factory))
 
     result = await make_flow(tmp_path).async_step_user(INPUT)
     assert result["errors"] == {CONF_HOST: "cannot_connect"}

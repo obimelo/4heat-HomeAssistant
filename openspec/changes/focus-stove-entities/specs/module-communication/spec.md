@@ -4,7 +4,7 @@
 
 ### Requirement: Post-command refresh
 
-After a native control send attempt, its requested value SHALL remain provisional until confirmed or verified. If unconfirmed, the integration SHALL request a debounced refresh after 25 seconds even for an empty reply, `ERR`, or timeout. It SHALL notify only for a fresh mismatch and drop unchecked assumptions after 50 seconds. Other commands SHALL keep existing refresh and reply behavior.
+After a native control send attempt, its requested value SHALL remain provisional until confirmed or verified. If unconfirmed, it SHALL request a debounced refresh after 1.5 seconds for boiler target and combustion power, and after 25 seconds for stove power and clear error, even for an empty reply, `ERR`, or timeout. It SHALL notify only for a fresh mismatch and drop unchecked assumptions after 50 seconds. Other commands SHALL keep existing refresh and reply behavior.
 
 #### Scenario: Commands are sent close together
 - GIVEN a normal delayed command refresh is scheduled

@@ -13,6 +13,7 @@ Notes on the module (tested on a Fogo Montanha Square D pellet insert):
   trusted setpoint / room values are kept until the probe is back.
 """
 import asyncio
+from asyncio import sleep
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import timedelta
@@ -32,12 +33,13 @@ from .boiler import (
     COMBUSTION_POWER_VALUES, combustion_power_option, whole_value,
 )
 from .const import (
-    DOMAIN, SOCKET_TIMEOUT, DATA_QUERY, ERROR_QUERY,
+    DOMAIN, SOCKET_TIMEOUT, POLL_EXCHANGE_TIMEOUT, COMMAND_EXCHANGE_TIMEOUT,
+    DATA_QUERY, ERROR_QUERY,
     RESULT_ERROR, CONF_MODE, CONF_BOILER_CONTROLS, DEFAULT_BOILER_CONTROLS,
     MODES, MODE_NAMES, MODE_TYPE, ERROR_TYPE,
     SETPOINT_ID, ROOM_TEMP_ID, BOILER_TARGET_ID, BOILER_WATER_ID, POWER_TYPE,
 )
-from .transport import exchange, is_reading_token, reply_tokens
+from .transport import command_exchange, exchange, is_reading_token, reply_tokens
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -45,6 +47,8 @@ POLL_INTERVAL = timedelta(seconds=120)
 BACKOFF_INTERVAL = timedelta(minutes=5)
 FAILURES_BEFORE_UNAVAILABLE = 3      # keep last data for a couple of missed polls
 CONFIRM_DELAY = 25                   # s, re-read after a command
+SETTINGS_READBACK_DELAY = 1.5
+BOILER_DIAL_DEBOUNCE = 2
 # Leave room for Home Assistant's refresh debounce and the socket exchange.
 CONTROL_CONFIRM_TIMEOUT = CONFIRM_DELAY + 2 * SOCKET_TIMEOUT + 5
 SETPOINT_RANGE = (5, 30)             # °C, outside = internal probe fallback
@@ -66,6 +70,13 @@ class _ControlConfirmation:
     readback_due: bool = False
     startup_acknowledged: bool = False
     cancel_callbacks: tuple[Callable[[], None], ...] = ()
+
+
+@dataclass
+class _BoilerDialRequest:
+    """A dial value waiting for the user to finish adjusting it."""
+
+    value: int
 
 
 def _reported_control_value(control_id: str, reading) -> int | None:
@@ -110,6 +121,7 @@ class FourHeatDataUpdateCoordinator(DataUpdateCoordinator):
         self._sensor_poll_in_progress = False
         self._confirm_unsub = None
         self._confirmations: dict[str, _ControlConfirmation] = {}
+        self._boiler_dial_request: _BoilerDialRequest | None = None
         self._retired = False
         self.boiler_controls = options.get(CONF_BOILER_CONTROLS, DEFAULT_BOILER_CONTROLS)
         self.swiches = [MODE_TYPE]
@@ -155,9 +167,11 @@ class FourHeatDataUpdateCoordinator(DataUpdateCoordinator):
         }
 
     # ------------------------------------------------------------------ network
-    def _exchange(self, payload: bytes) -> str:
+    def _exchange(self, payload: bytes, exchange_timeout: float | None = None) -> str:
         """One TCP request/response with the module (runs in the executor)."""
-        return exchange(self._host, payload)
+        if exchange_timeout is None:
+            return command_exchange(self._host, payload)
+        return exchange(self._host, payload, exchange_timeout=exchange_timeout)
 
     async def _send(self, payload: bytes, label: str) -> bool:
         """Send a command, serialized with polling."""
@@ -171,7 +185,7 @@ class FourHeatDataUpdateCoordinator(DataUpdateCoordinator):
     async def _send_locked(self, payload: bytes, label: str, *, check_reply=False) -> bool:
         """Send a frame while the caller holds the exchange lock."""
         try:
-            async with asyncio.timeout(SOCKET_TIMEOUT + 5):
+            async with asyncio.timeout(COMMAND_EXCHANGE_TIMEOUT + 5):
                 answer = await self.hass.async_add_executor_job(self._exchange, payload)
         except Exception as ex:  # noqa: BLE001
             _LOGGER.error("4heat: %s failed: %s", label, ex)
@@ -190,16 +204,22 @@ class FourHeatDataUpdateCoordinator(DataUpdateCoordinator):
         mode, _ = (self.data or {}).get(MODE_TYPE, (None, None))
         return mode in MODE_NAMES and mode != 0
 
-    async def async_read_boiler_water(self) -> tuple[int, str] | None:
+    async def async_read_boiler_water(
+        self, *, wait_for_lock: bool = False,
+    ) -> tuple[int, str] | None:
         """Read only the water temperature from a read-only bulk reply."""
-        if self._retired or not self.boiler_water_fast_poll_enabled or self._lock.locked():
+        if self._lock.locked() and not wait_for_lock:
             return None
         try:
             async with self._lock:
+                if self._retired or not self.boiler_water_fast_poll_enabled:
+                    return None
                 self._sensor_poll_in_progress = True
                 try:
                     async with asyncio.timeout(SOCKET_TIMEOUT + 5):
-                        reply = await self.hass.async_add_executor_job(self._exchange, DATA_QUERY)
+                        reply = await self.hass.async_add_executor_job(
+                            self._exchange, DATA_QUERY, POLL_EXCHANGE_TIMEOUT,
+                        )
                 finally:
                     self._sensor_poll_in_progress = False
         except (OSError, UnicodeError) as err:
@@ -228,11 +248,11 @@ class FourHeatDataUpdateCoordinator(DataUpdateCoordinator):
         """Fetch data from 4heat."""
 
         def _read_current_reply() -> dict:
-            items = reply_tokens(self._exchange(DATA_QUERY))
+            items = reply_tokens(self._exchange(DATA_QUERY, POLL_EXCHANGE_TIMEOUT))
             if not items or items[0] == "":
                 raise UpdateFailed("Empty answer from the 4heat module")
             if items[0] == RESULT_ERROR:
-                items = reply_tokens(self._exchange(ERROR_QUERY))
+                items = reply_tokens(self._exchange(ERROR_QUERY, POLL_EXCHANGE_TIMEOUT))
                 if items[0] in ("", RESULT_ERROR):
                     raise UpdateFailed("No usable reply from the 4heat fallback query")
             readings = {}
@@ -359,6 +379,12 @@ class FourHeatDataUpdateCoordinator(DataUpdateCoordinator):
         return pending
 
     def _schedule_control_readback(self, control_id: str, pending: _ControlConfirmation) -> None:
+        delay = (
+            SETTINGS_READBACK_DELAY
+            if control_id in (BOILER_TARGET_ID, POWER_TYPE)
+            else CONFIRM_DELAY
+        )
+
         async def _check(_now):
             if self._confirmations.get(control_id) is pending:
                 pending.readback_due = True
@@ -370,7 +396,7 @@ class FourHeatDataUpdateCoordinator(DataUpdateCoordinator):
                 self.async_update_listeners()
 
         pending.cancel_callbacks = (
-            async_call_later(self.hass, CONFIRM_DELAY, _check),
+            async_call_later(self.hass, delay, _check),
             async_call_later(self.hass, CONTROL_CONFIRM_TIMEOUT, _expire),
         )
 
@@ -395,6 +421,7 @@ class FourHeatDataUpdateCoordinator(DataUpdateCoordinator):
     async def async_shutdown(self) -> None:
         """Cancel this stove's delayed command refresh before retiring it."""
         self._retired = True
+        self._boiler_dial_request = None
         if self._confirm_unsub:
             self._confirm_unsub()
             self._confirm_unsub = None
@@ -456,6 +483,8 @@ class FourHeatDataUpdateCoordinator(DataUpdateCoordinator):
     @property
     def boiler_target_value(self) -> int | None:
         """Return the provisional or reported boiler target for the dial."""
+        if self._boiler_dial_request is not None:
+            return self._boiler_dial_request.value
         if (assumed := self.assumed_control_value(BOILER_TARGET_ID)) is not None:
             return assumed
         reading = (self.data or {}).get(BOILER_TARGET_ID)
@@ -499,21 +528,52 @@ class FourHeatDataUpdateCoordinator(DataUpdateCoordinator):
         """Write a supported boiler target without changing the stove's power state."""
         await self._async_set_boiler_control(BOILER_TARGET_ID, value)
 
+    async def async_adjust_boiler_dial(self, value) -> None:
+        """Publish the dial's latest adjustment and send it after input settles."""
+        request = _BoilerDialRequest(self._boiler_target_wire_value(value))
+        self._boiler_dial_request = request
+        self.async_update_listeners()
+        try:
+            await sleep(BOILER_DIAL_DEBOUNCE)
+            await self._async_set_boiler_control(BOILER_TARGET_ID, request.value, dial_request=request)
+        finally:
+            if self._boiler_dial_request is request:
+                self._boiler_dial_request = None
+                if self.boiler_target_value != request.value:
+                    self.async_update_listeners()
+
     async def async_set_combustion_power(self, value) -> None:
         """Write a supported power level; accept either numeric Auto code as input."""
         await self._async_set_boiler_control(POWER_TYPE, value)
 
-    async def _async_set_boiler_control(self, reading_id: str, value) -> None:
+    def _boiler_target_wire_value(self, value) -> int:
+        limits = self.boiler_target_range
+        if limits is None:
+            raise ServiceValidationError("The boiler water target is not writable right now.")
+        low, high = limits
+        wire_value = whole_value(value, low, high)
+        if wire_value is None:
+            raise ServiceValidationError(f"Enter a whole-degree boiler target from {low} to {high} °C.")
+        return wire_value
+
+    async def _async_set_boiler_control(
+        self, reading_id: str, value, *, dial_request: _BoilerDialRequest | None = None,
+    ) -> None:
         """Recheck the current reply under lock, then request eventual readback."""
         async with self._lock:
             if reading_id == BOILER_TARGET_ID:
-                limits = self.boiler_target_range
-                if limits is None:
-                    raise ServiceValidationError("The boiler water target is not writable right now.")
-                low, high = limits
-                wire_value = whole_value(value, low, high)
-                if wire_value is None:
-                    raise ServiceValidationError(f"Enter a whole-degree boiler target from {low} to {high} °C.")
+                if dial_request is not None and self._boiler_dial_request is not dial_request:
+                    return
+                wire_value = self._boiler_target_wire_value(value)
+                pending = self.assumed_control_value(BOILER_TARGET_ID)
+                if dial_request is not None:
+                    reported = (self.data or {}).get(BOILER_TARGET_ID)
+                    if pending is None and reported is not None and reported[0] == wire_value:
+                        return
+                elif self._boiler_dial_request is not None:
+                    self._boiler_dial_request = None
+                    if pending == wire_value:
+                        self.async_update_listeners()
             else:
                 if not self.can_set_combustion_power:
                     raise ServiceValidationError("Combustion power is not writable right now.")

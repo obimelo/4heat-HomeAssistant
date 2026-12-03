@@ -37,6 +37,12 @@ Combustion Power SHALL offer **Auto, P5, P4, P3, P2, P1** in that order. P1–P5
 
 Boiler and combustion controls SHALL show the requested value provisionally after validation without changing reported telemetry. A fresh readback SHALL replace the assumption; only a comparable fresh mismatch after the verification check SHALL send a failure notification. Missing or unusable readback SHALL clear the assumption without a mismatch notification. Existing eligibility rules SHALL still use fresh reported readings.
 
+#### Scenario: The boiler dial is adjusted repeatedly
+- GIVEN the boiler target is writable
+- WHEN the user adjusts the dial several times within two seconds of the previous adjustment
+- THEN the dial shows each valid request provisionally
+- AND only the final changed value is sent after two seconds without input, if still writable
+
 #### Scenario: A setting is not applied despite a reply
 - GIVEN the reported option is P3 and the user requests Auto
 - WHEN the command starts

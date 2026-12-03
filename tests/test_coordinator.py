@@ -3,7 +3,7 @@
 import asyncio
 from datetime import timedelta
 from importlib import import_module
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, MagicMock, Mock, call
 
 from homeassistant.const import CONF_HOST
 from homeassistant.core import HomeAssistant
@@ -18,6 +18,7 @@ switch = import_module("custom_components.4heat.switch")
 water_heater = import_module("custom_components.4heat.water_heater")
 select = import_module("custom_components.4heat.select")
 sensor = import_module("custom_components.4heat.sensor")
+transport = import_module("custom_components.4heat.transport")
 
 
 @pytest_asyncio.fixture
@@ -135,7 +136,7 @@ async def test_boiler_water_polls_independently_and_retries(coordinator, monkeyp
         assert water.native_value == 60
         await coordinator.async_refresh()
         assert fast._unsub_refresh is not None
-        assert fast.update_interval == timedelta(seconds=20)
+        assert fast.update_interval == timedelta(seconds=30)
         assert water.native_value == 60
         await fast.async_refresh()
         assert f"raw tokens: ['{marker}30017000000000062']" in caplog.text
@@ -146,16 +147,18 @@ async def test_boiler_water_polls_independently_and_retries(coordinator, monkeyp
         async with coordinator._lock:
             await fast.async_refresh()
         assert exchange.call_count == 3
+        assert fast.update_interval == timedelta(seconds=30)
         for _ in range(2):
             await fast.async_refresh()
             assert not fast.last_update_success
-            assert fast.update_interval == timedelta(seconds=20)
+            assert fast.update_interval == timedelta(seconds=10)
             assert fast._unsub_refresh is not None
             assert water.native_value == 60
             assert coordinator.failures == 0
 
         await fast.async_refresh()
         assert (water.native_value, power.native_value, state.native_value) == (65, "P3", "Run")
+        assert fast.update_interval == timedelta(seconds=30)
         await coordinator.async_refresh()
         assert (power.native_value, state.native_value) == ("P4", "Run")
         assert coordinator.update_interval == timedelta(minutes=2)
@@ -167,6 +170,192 @@ async def test_boiler_water_polls_independently_and_retries(coordinator, monkeyp
         assert fast._unsub_refresh is not None
         assert water.native_value == 67  # Don't reuse the previous run's fast reading.
         assert [call.args[0] for call in exchange.call_args_list] == [const.DATA_QUERY] * 9
+    finally:
+        water._call_on_remove_callbacks()
+        await fast.async_shutdown()
+
+
+@pytest.mark.asyncio
+async def test_boiler_water_reconnects_after_two_minutes(coordinator, monkeypatch):
+    clock = Mock(return_value=100)
+    monkeypatch.setattr(sensor, "monotonic", clock)
+    monkeypatch.setattr(transport, "monotonic", lambda: 100)
+    sockets = [Mock() for _ in range(4)]
+    for sock in sockets[:3]:
+        sock.recv.side_effect = TimeoutError("simulated timeout")
+    sockets[3].recv.return_value = b'["SEC","1","J30017000000000065"]'
+    connections = [MagicMock() for _ in sockets]
+    for connection, sock in zip(connections, sockets, strict=True):
+        connection.__enter__.return_value = sock
+    socket_api = Mock(wraps=transport.socket)
+    socket_api.socket.side_effect = connections
+    socket_api.gethostbyname.return_value = "192.0.2.1"
+    monkeypatch.setattr(transport, "socket", socket_api)
+
+    coordinator.async_set_updated_data({const.MODE_TYPE: [5, "J"]})
+    water = sensor.FourHeatBoilerWater(coordinator, const.BOILER_WATER_ID, "My stove")
+    monkeypatch.setattr(water, "async_write_ha_state", Mock())
+    await water.async_added_to_hass()
+    fast = water._water_coordinator
+    try:
+        await fast.async_refresh()
+        assert fast.update_interval == timedelta(seconds=10)
+        assert water._retry_deadline == 220
+
+        clock.return_value = 210
+        async with coordinator._lock:
+            await fast.async_refresh()
+        assert socket_api.socket.call_count == 1
+        assert water._retry_deadline == 220
+
+        clock.return_value = 217
+        await fast.async_refresh()
+        assert fast.update_interval == timedelta(seconds=3)
+        assert water._retry_deadline == 220
+
+        clock.return_value = 220
+        async with coordinator._lock:
+            refresh = asyncio.create_task(fast.async_refresh())
+            await asyncio.sleep(0)
+            assert not refresh.done()
+            assert socket_api.socket.call_count == 2
+        await refresh
+
+        assert socket_api.socket.call_count == 3
+        assert water._retry_deadline == 340
+        assert fast.update_interval == timedelta(seconds=10)
+
+        clock.return_value = 230
+        await fast.async_refresh()
+        assert socket_api.socket.call_count == 4
+        for connection, sock in zip(connections, sockets, strict=True):
+            connection.__exit__.assert_called_once()
+            sock.connect.assert_called_once_with(("192.0.2.1", const.TCP_PORT))
+            assert sock.settimeout.call_args_list == [call(4.5)] * 3
+            sock.sendall.assert_called_once_with(const.DATA_QUERY)
+        assert water.native_value == 65
+        assert water._retry_deadline is None
+        assert fast.update_interval == timedelta(seconds=30)
+    finally:
+        water._call_on_remove_callbacks()
+        await fast.async_shutdown()
+
+
+@pytest.mark.parametrize("after_send", [103, 104.5], ids=["reply", "deadline"])
+def test_poll_socket_uses_one_deadline_and_closes(monkeypatch, after_send):
+    clock = Mock(side_effect=[100, 100, 101, after_send])
+    monkeypatch.setattr(transport, "monotonic", clock)
+    connection = MagicMock()
+    sock = connection.__enter__.return_value
+    sock.recv.return_value = b'["SEL","0"]'
+    socket_api = Mock(wraps=transport.socket)
+    socket_api.socket.return_value = connection
+    socket_api.gethostbyname.return_value = "192.0.2.1"
+    monkeypatch.setattr(transport, "socket", socket_api)
+
+    if after_send == 104.5:
+        with pytest.raises(TimeoutError):
+            transport.exchange("simulated.invalid", const.DATA_QUERY, exchange_timeout=4.5)
+        assert sock.settimeout.call_args_list == [call(4.5), call(3.5)]
+        sock.recv.assert_not_called()
+    else:
+        assert transport.exchange(
+            "simulated.invalid", const.DATA_QUERY, exchange_timeout=4.5,
+        ) == '["SEL","0"]'
+        assert sock.settimeout.call_args_list == [call(4.5), call(3.5), call(1.5)]
+        sock.recv.assert_called_once_with(const.SOCKET_BUFFER)
+    connection.__exit__.assert_called_once()
+
+
+@pytest.mark.parametrize("fails_after_connect", [False, True])
+def test_command_retries_connect_but_never_replays_a_send(monkeypatch, fails_after_connect):
+    now = 0
+
+    def advance(delay):
+        nonlocal now
+        now += delay
+
+    monkeypatch.setattr(transport, "monotonic", lambda: now)
+    monkeypatch.setattr(transport, "sleep", advance)
+    first, second = MagicMock(), MagicMock()
+    initial_socket, retry_socket = first.__enter__.return_value, second.__enter__.return_value
+    initial_socket.connect.side_effect = ConnectionRefusedError()
+    if fails_after_connect:
+        retry_socket.recv.side_effect = TimeoutError("no response")
+    else:
+        retry_socket.recv.return_value = b'["SEC","0"]'
+    socket_api = Mock(wraps=transport.socket)
+    socket_api.socket.side_effect = [first, second]
+    socket_api.gethostbyname.return_value = "192.0.2.1"
+    monkeypatch.setattr(transport, "socket", socket_api)
+
+    if fails_after_connect:
+        with pytest.raises(TimeoutError, match="no response"):
+            transport.command_exchange("simulated.invalid", const.ON_CMD)
+    else:
+        assert transport.command_exchange("simulated.invalid", const.ON_CMD) == '["SEC","0"]'
+    assert now == 3.5
+    assert socket_api.socket.call_count == 2
+    initial_socket.sendall.assert_not_called()
+    retry_socket.sendall.assert_called_once_with(const.ON_CMD)
+    assert retry_socket.settimeout.call_args_list == [call(1.5), call(3.5), call(3.5)]
+    first.__exit__.assert_called_once()
+    second.__exit__.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stopped_mode", [0, 999, None], ids=["off", "unknown", "removed"])
+@pytest.mark.parametrize("read_fails", [False, True])
+async def test_boiler_water_discards_in_flight_poll_on_stop(
+    coordinator, monkeypatch, stopped_mode, read_fails,
+):
+    coordinator.async_set_updated_data({
+        const.MODE_TYPE: [5, "J"], const.BOILER_WATER_ID: [60, "J"],
+    })
+    water = sensor.FourHeatBoilerWater(coordinator, const.BOILER_WATER_ID, "My stove")
+    monkeypatch.setattr(water, "async_write_ha_state", Mock())
+    read = AsyncMock(side_effect=coordinator_module.UpdateFailed("simulated failure"))
+    monkeypatch.setattr(coordinator, "async_read_boiler_water", read)
+    await water.async_added_to_hass()
+    fast = water._water_coordinator
+
+    read_started = asyncio.Event()
+    finish_read = asyncio.Event()
+
+    async def blocked_read(**kwargs):
+        read_started.set()
+        await finish_read.wait()
+        if read_fails:
+            raise coordinator_module.UpdateFailed("simulated stale failure")
+        return (65, "J")
+
+    try:
+        await fast.async_refresh()
+        assert fast.update_interval == timedelta(seconds=10)
+        read.side_effect = blocked_read
+        refresh = asyncio.create_task(fast.async_refresh())
+        try:
+            await read_started.wait()
+            if stopped_mode is None:
+                water._call_on_remove_callbacks()
+            else:
+                stopped = {**coordinator.data, const.MODE_TYPE: [stopped_mode, "J"]}
+                coordinator.async_set_updated_data(stopped)
+            assert fast._unsub_refresh is None
+            assert water.native_value == 60
+            assert water._retry_deadline is None
+            if stopped_mode is not None:
+                coordinator.async_set_updated_data({**stopped, const.MODE_TYPE: [5, "J"]})
+        finally:
+            finish_read.set()
+            await refresh
+
+        assert fast.last_update_success
+        assert fast.data is None
+        assert water.native_value == 60
+        assert water._retry_deadline is None
+        assert fast.update_interval == timedelta(seconds=30)
+        assert (fast._unsub_refresh is None) == (stopped_mode is None)
     finally:
         water._call_on_remove_callbacks()
         await fast.async_shutdown()
@@ -187,8 +376,8 @@ async def test_fallback_and_skipped_exchange_do_not_use_stale_registers(coordina
         "30001": [0, "I"], "30002": [0, "I"], "30017": [56, "I"],
     }
     assert coordinator.data["20364"] == [3, "B"]
-    assert [call.args[0] for call in exchange.call_args_list] == [
-        const.DATA_QUERY, const.DATA_QUERY, const.ERROR_QUERY,
+    assert exchange.call_args_list == [
+        call(const.DATA_QUERY, 4.5), call(const.DATA_QUERY, 4.5), call(const.ERROR_QUERY, 4.5),
     ]
 
     last_ok = coordinator.last_ok
@@ -322,7 +511,7 @@ async def test_matching_readback_clears_assumption_without_notifying(
     await coordinator.async_refresh()  # A routine poll may still see the old value.
     assert (entity.current_option, reported.native_value) == ("Auto", "P3")
     create.assert_not_called()
-    await take_check(timers, coordinator_module.CONFIRM_DELAY)(None)
+    await take_check(timers, coordinator_module.SETTINGS_READBACK_DELAY)(None)
     assert coordinator.data[const.POWER_TYPE] == [7, "B"]
     assert coordinator.assumed_control_value(const.POWER_TYPE) is None
     assert (entity.current_option, reported.native_value) == ("Auto", "Auto")
@@ -346,7 +535,7 @@ async def test_notify_only_after_readback_confirms_a_mismatch(
     await entity.async_select_option("Auto")
     assert entity.current_option == "Auto"
     create.assert_not_called()
-    await take_check(timers, coordinator_module.CONFIRM_DELAY)(None)
+    await take_check(timers, coordinator_module.SETTINGS_READBACK_DELAY)(None)
     assert entity.current_option == "P2"
     refresh.assert_awaited_once()
     create.assert_called_once()
@@ -376,7 +565,7 @@ async def test_unverified_value_is_removed_without_a_mismatch_notice(
     entity = select.FourHeatCombustionPower(coordinator, "Test stove")
     await entity.async_select_option("Auto")
     assert entity.current_option == "Auto"
-    await take_check(timers, coordinator_module.CONFIRM_DELAY)(None)
+    await take_check(timers, coordinator_module.SETTINGS_READBACK_DELAY)(None)
     if not readback:
         assert entity.current_option == "Auto"
         await take_check(timers, coordinator_module.CONTROL_CONFIRM_TIMEOUT)(None)
@@ -395,18 +584,66 @@ async def test_new_power_request_replaces_pending_feedback_and_unload_stops_chec
     monkeypatch.setattr(coordinator, "_exchange", exchange)
     await coordinator.async_refresh()
     await coordinator.async_set_combustion_power(6)
-    old_check = take_check(timers, coordinator_module.CONFIRM_DELAY)
+    old_check = take_check(timers, coordinator_module.SETTINGS_READBACK_DELAY)
     await coordinator.async_set_combustion_power(5)
     await old_check(None)
     refresh.assert_not_awaited()
     assert coordinator.assumed_control_value(const.POWER_TYPE) == 5
 
-    check = take_check(timers, coordinator_module.CONFIRM_DELAY)
+    check = take_check(timers, coordinator_module.SETTINGS_READBACK_DELAY)
     await coordinator.async_shutdown()
     await check(None)
     refresh.assert_not_awaited()
     assert not timers
     create.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("final_action", ["send", "unload", "service"])
+async def test_boiler_dial_coalesces_adjustments(coordinator, monkeypatch, final_action):
+    exchange = Mock(side_effect=['["SEC","1","B20199000000000063"]', '["SEC","0"]'])
+    monkeypatch.setattr(coordinator, "_exchange", exchange)
+    waits = []
+
+    async def hold(delay):
+        assert delay == 2
+        ready = asyncio.Event()
+        waits.append(ready)
+        await ready.wait()
+
+    monkeypatch.setattr(coordinator_module, "sleep", hold)
+    await coordinator.async_refresh()
+    dial = water_heater.FourHeatBoilerDial(coordinator, "Test stove")
+    adjustments = []
+    try:
+        for value in (69, 70):
+            adjustments.append(asyncio.create_task(dial.async_set_temperature(temperature=value)))
+            await asyncio.sleep(0)
+            assert dial.native_target_temperature == value
+            assert coordinator.data[const.BOILER_TARGET_ID] == [63, "B"]
+            assert exchange.call_count == 1
+
+        waits[0].set()
+        await adjustments[0]
+        assert exchange.call_count == 1
+        if final_action == "unload":
+            await coordinator.async_shutdown()
+        elif final_action == "service":
+            await coordinator.async_set_boiler_target(71)
+        waits[1].set()
+        await adjustments[1]
+
+        payloads = [request.args[0] for request in exchange.call_args_list]
+        assert payloads == {
+            "send": [const.DATA_QUERY, b'["SEC","1","B20199000000000070"]'],
+            "unload": [const.DATA_QUERY],
+            "service": [const.DATA_QUERY, b'["SEC","1","B20199000000000071"]'],
+        }[final_action]
+        assert dial.native_target_temperature == {"send": 70, "unload": 63, "service": 71}[final_action]
+    finally:
+        for ready in waits:
+            ready.set()
+        await asyncio.gather(*adjustments, return_exceptions=True)
 
 
 @pytest.mark.asyncio
@@ -446,7 +683,12 @@ async def test_other_controls_confirm_only_from_fresh_readings(
     create.assert_not_called()
     assert coordinator.data[reading_id][0] == int(before[7:])
     refresh.assert_not_awaited()
-    await take_check(timers, coordinator_module.CONFIRM_DELAY)(None)
+    delay = (
+        coordinator_module.SETTINGS_READBACK_DELAY
+        if reading_id == const.BOILER_TARGET_ID
+        else coordinator_module.CONFIRM_DELAY
+    )
+    await take_check(timers, delay)(None)
     assert coordinator.data[reading_id][0] == int(after[7:])
     assert getattr(entity, attribute) == assumed
     assert coordinator.assumed_control_value(reading_id) is None
@@ -499,7 +741,7 @@ async def test_clear_error_turn_on_only_refreshes(coordinator, monkeypatch, cont
     entity = switch.FourHeatSwitch(coordinator, const.ERROR_TYPE, "Test stove")
     await entity.async_turn_on()
     refresh.assert_awaited_once()
-    exchange.assert_called_once_with(const.DATA_QUERY)
+    exchange.assert_called_once_with(const.DATA_QUERY, 4.5)
     create.assert_not_called()
     assert not timers
 
@@ -516,7 +758,7 @@ async def test_waiting_command_rechecks_latest_eligibility(coordinator, monkeypa
         coordinator._fresh_readings = {}
     with pytest.raises(ServiceValidationError):
         await write
-    exchange.assert_called_once_with(const.DATA_QUERY)
+    exchange.assert_called_once_with(const.DATA_QUERY, 4.5)
 
 
 @pytest.mark.asyncio

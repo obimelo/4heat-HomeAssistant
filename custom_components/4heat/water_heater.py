@@ -90,4 +90,4 @@ class FourHeatBoilerDial(CoordinatorEntity, WaterHeaterEntity):
             and self.hass.config.units.temperature_unit == UnitOfTemperature.FAHRENHEIT
         ):
             target = round(target)
-        await self.coordinator.async_set_boiler_target(target)
+        await self.coordinator.async_adjust_boiler_dial(target)

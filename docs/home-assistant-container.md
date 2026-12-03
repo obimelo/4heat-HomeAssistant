@@ -1,6 +1,6 @@
-# Install HA-4heat in Home Assistant Container
+# Install 4heat-homeassistant in Home Assistant Container
 
-HA-4heat is a **custom integration**, not a separate Docker service or a Home Assistant app/add-on. Install it in your existing Home Assistant container's persistent `/config/custom_components/4heat` directory. You do not need to build a Home Assistant image, change your Compose file, or install the Windows controller on the Docker host.
+4heat-homeassistant is a **custom integration**, not a separate Docker service or a Home Assistant app/add-on. Install it in your existing Home Assistant container's persistent `/config/custom_components/4heat` directory. You do not need to build a Home Assistant image, change your Compose file, or install the Windows controller on the Docker host.
 
 The command examples below use a Bash shell on the Docker host (or an SSH session to it) unless marked **PowerShell**. Replace the example container name, host address, and paths with yours.
 
@@ -16,7 +16,7 @@ docker inspect --format '{{range .Mounts}}{{if eq .Destination "/config"}}{{.Typ
 ```
 
 - The project declares Home Assistant **2025.1 or later** as its minimum. The integration has been tested against Home Assistant Core 2025.1.4 and 2026.11.3 with simulated stove replies, not every Home Assistant release or stove model.
-- **`bind`**: The source is your host configuration directory, e.g. `/srv/homeassistant/config`. It should contain `configuration.yaml`. Use the existing mount; don't create a new one for HA-4heat.
+- **`bind`**: The source is your host configuration directory, e.g. `/srv/homeassistant/config`. It should contain `configuration.yaml`. Use the existing mount; don't create a new one for 4heat-homeassistant.
 - **`volume`**: `/config` lives in a Docker-managed volume. Use the container commands in this guide instead of editing Docker's internal volume directory.
 - If there is **no `/config` mount**, stop here: a copy inside the container alone might disappear when it is recreated. Back up the existing configuration and set up a persistent mount using the [official Home Assistant Container guide](https://www.home-assistant.io/installation/linux/#install-home-assistant-container) before installing. If the mount is read-only inside the container, install on the host side of a writable bind mount instead.
 
@@ -35,22 +35,22 @@ For manual installation, the only files you need are **`custom_components/4heat/
 Package the current working files, then upload the ZIP to your Docker host. The example assumes SSH/SCP access; an existing file share or other transfer method works too.
 
 ```powershell
-Set-Location 'C:\Source\Repos\obimelo\HA-4heat'
-$package = Join-Path $env:TEMP 'HA-4heat-component.zip'
+Set-Location 'C:\Source\Repos\obimelo\4heat-homeassistant'
+$package = Join-Path $env:TEMP '4heat-homeassistant-component.zip'
 Compress-Archive -LiteralPath '.\custom_components\4heat' -DestinationPath $package -Force
 $dockerHost = 'your-user@your-docker-host'
-scp $package "${dockerHost}:~/HA-4heat-component.zip"
+scp $package "${dockerHost}:~/4heat-homeassistant-component.zip"
 ```
 
 On the Docker host, unpack it into a temporary directory:
 
 ```bash
 unpack_dir=$(mktemp -d)
-unzip "$HOME/HA-4heat-component.zip" -d "$unpack_dir"
+unzip "$HOME/4heat-homeassistant-component.zip" -d "$unpack_dir"
 SRC="$unpack_dir/4heat"
 ```
 
-If the correct source checkout is already on the Docker host, skip packaging and unpacking. Set `SRC` to its `custom_components/4heat` path instead, e.g. `SRC=/srv/repos/HA-4heat/custom_components/4heat`.
+If the correct source checkout is already on the Docker host, skip packaging and unpacking. Set `SRC` to its `custom_components/4heat` path instead, e.g. `SRC=/srv/repos/4heat-homeassistant/custom_components/4heat`.
 
 ## 3. Install in `/config` and restart
 
@@ -101,7 +101,7 @@ The option adds a **Boiler Target** dial (60–80 °C, or a tighter range report
 
 All four controls (**Power ON/OFF**, **Clear Error**, **Boiler Target**, and **Combustion Power**) immediately show the requested value. The integration verifies it against a fresh stove reading, requesting a check after about 25 seconds if needed. It corrects the control and sends a notification only if the stove reports a different value. After a successful Power ON reply from **OFF**, the **State** sensor displays **Check Up** until a fresh State reading takes over; its raw `num_val` attribute remains the reported value.
 
-The read-only **Combustion Power** and **Boiler target** sensors are visible by default alongside the controls. When you upgrade, HA-4heat unhides sensors it previously hid automatically without changing manual visibility settings.
+The read-only **Combustion Power** and **Boiler target** sensors are visible by default alongside the controls. When you upgrade, 4heat-homeassistant unhides sensors it previously hid automatically without changing manual visibility settings.
 
 ## Troubleshooting
 

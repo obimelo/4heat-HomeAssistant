@@ -1,4 +1,4 @@
-# homeassistant-4heat
+# 4heat-HomeAssistant
 
 Home Assistant Component for 4heat stove devices
 
@@ -8,8 +8,7 @@ Home Assistant Component for 4heat stove devices
 
 ### Installation
 
-Copy the repository's `custom_components/4heat/` directory to
-`<config_dir>/custom_components/4heat/`.
+Copy the repository's `custom_components/4heat/` directory to `<config_dir>/custom_components/4heat/`.
 
 Running Home Assistant in Docker? See the [Home Assistant Container installation guide](docs/home-assistant-container.md)
 for deployment, configuration, troubleshooting, and rollback.
@@ -46,8 +45,9 @@ BETA * BETA * BETA - Not finished yet - BETA * BETA * BETA
 Open **Boiler Target** on the stove's device page to use Home Assistant's
 circular water-temperature dial. It shows the measured **Boiler water**
 temperature and adjusts the target in whole degrees from 60–80 °C, or within
-tighter limits reported by the stove. Setting a target does not start the
-stove and is allowed while the stove is confirmed off.
+tighter limits reported by the stove. The dial shows adjustments immediately
+and sends only the final value after 2 seconds without input. Setting a
+target does not start the stove and is allowed while the stove is confirmed off.
 
 On upgrade, Home Assistant removes the old `number` entity. Update any
 automations that used it to call `water_heater.set_temperature` on **Boiler Target**.
@@ -56,11 +56,13 @@ The dial becomes editable once the stove has reported a boiler target.
 The **Combustion Power** dropdown offers **Auto, P5, P4, P3, P2, P1** in that order. It changes the
 configured setting, not the stove's on/off state or its measured power.
 The four controls show the requested value immediately while the stove is being
-checked. A matching fresh reading confirms the change; otherwise HA-4heat
-requests a readback after about 25 seconds. If the fresh readback differs from
-the request, the control returns to the stove's value and **Notifications**
-explains the difference. A missing reading or timeout drops the temporary value
-without claiming the change failed. The integration does not resend commands.
+checked. A matching fresh reading confirms the change. The integration requests
+a readback about 1.5 seconds after a boiler target or combustion power write,
+and about 25 seconds after a power switch or clear-error command. If the fresh
+readback differs from the request, the control returns to the stove's value and
+**Notifications** explains the difference. A missing reading or timeout drops the temporary value
+without claiming the change failed. The integration never resends a command
+after it has started transmitting it.
 The **State** sensor shows **Check Up** as soon as the stove acknowledges a
 Power ON command sent from **OFF**. This is provisional until the next fresh
 state reading; the sensor's `num_val` attribute still reflects the reported state.
@@ -80,11 +82,21 @@ automations that call `select.select_option`, replace `Level 1`–`Level 5` with
 ### Connection to the Wi-Fi module
 
 The module's local server saturates easily, so the integration makes only one TCP
-exchange at a time. **State**, **Combustion Power**, and the other entities use
-the normal 2-minute poll. **Boiler water** uses the same poll while the stove
-reports **OFF** or its state is unknown. In a reported non-OFF mode, it has
-an independent 20-second poll. If that read fails, the sensor uses the normal
-bulk reading if available and retries after 20 seconds while fast polling is active.
+exchange at a time. Each poll request uses a fresh connection with a 4.5-second
+timeout and closes it after the reply or on failure. **State**, **Combustion
+Power**, and the other entities use the normal 2-minute poll. **Boiler water**
+uses the same poll while the stove reports **OFF** or its state is unknown.
+Otherwise, it polls every 30 seconds.
+If a read fails, the sensor uses the bulk reading if available and retries
+every 10 seconds for up to 2 minutes. If none succeeds, it opens a fresh TCP
+connection for another read. A failed recovery read starts a new retry window;
+a successful read restores the 30-second interval.
+
+Control commands use a separate TCP exchange. An initial connection failure
+can be retried once, about 3 seconds after the first attempt started. After
+connecting, the integration waits 0.5 seconds before sending, with a total
+command exchange budget of 7 seconds.
+
 Avoid sending read commands for IDs the stove does not report: on some modules
 this freezes the local server until a power cycle.
 

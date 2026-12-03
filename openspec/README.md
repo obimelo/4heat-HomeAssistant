@@ -1,4 +1,4 @@
-# HA-4heat OpenSpec baseline
+# 4heat-homeassistant OpenSpec baseline
 
 This is a source-derived baseline of `883c8f0` (`climate-setpoint-stability`, integration manifest version `0.7.0`). Requirements describe behavior in that revision, not proposed fixes or a guarantee of compatibility with every stove. Known limitations are listed separately below. The source was analyzed without connecting to Home Assistant or a stove.
 

@@ -1,6 +1,6 @@
 # Boiler control protocol findings
 
-These findings come from testing the sibling 4Heat Controller Windows app with one stove. They are not a device detection rule or a guarantee that another 4Heat model implements the same controls. HA-4heat uses them only when its boiler compatibility option is enabled for that entry.
+These findings come from testing the sibling 4Heat Controller Windows app with one stove. They are not a device detection rule or a guarantee that another 4Heat model implements the same controls. 4heat-homeassistant uses them only when its boiler compatibility option is enabled for that entry.
 
 | Register | Role on the tested setup |
 | --- | --- |
@@ -28,4 +28,4 @@ state as shown by the corresponding switch. If the reading is missing,
 unusable or times out, the assumption is dropped without a mismatch notice.
 No command is resent automatically.
 
-During Windows testing, the module returned `0` for `30006` while the official app showed about 20 °C. The source of the discrepancy was not verified. The room sensor and thermostat are not exposed by the current HA-4heat entity set.
+During Windows testing, the module returned `0` for `30006` while the official app showed about 20 °C. The source of the discrepancy was not verified. The room sensor and thermostat are not exposed by the current 4heat-homeassistant entity set.

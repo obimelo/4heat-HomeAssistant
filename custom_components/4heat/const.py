@@ -36,6 +36,8 @@ TCP_PORT = 80
 
 SOCKET_BUFFER = 1024
 SOCKET_TIMEOUT = 10
+POLL_EXCHANGE_TIMEOUT = 4.5
+COMMAND_EXCHANGE_TIMEOUT = 7
 
 SETPOINT_ID = "30138"   # room setpoint, reported and written with the "J" marker
 ROOM_TEMP_ID = "30006"  # room temperature

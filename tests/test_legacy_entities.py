@@ -105,7 +105,7 @@ async def test_combustion_selection_publishes_provisional_and_corrected_states(t
         assert hass.states.get(power.entity_id).state == "Auto"
         notify.assert_not_called()
         check = timers.call_args_list[0].args[2]
-        assert timers.call_args_list[0].args[1] == coordinator_module.CONFIRM_DELAY
+        assert timers.call_args_list[0].args[1] == coordinator_module.SETTINGS_READBACK_DELAY
         await check(None)
         assert hass.states.get(power.entity_id).state == "P2"
         notify.assert_called_once()
