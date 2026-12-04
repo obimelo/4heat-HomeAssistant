@@ -2,8 +2,8 @@
 
 Notes on the module (tested on a Fogo Montanha Square D pellet insert):
 - the module's local server saturates easily: only one TCP exchange is made at a
-  time (shared lock between polling and commands), polling runs every 120 s and
-  backs off to 5 min after a failure;
+  time (shared lock between polling and commands), with bulk polling on a
+  10-minute interval while off and a 20-second interval otherwise;
 - every socket call runs in the executor (no blocking I/O in the event loop);
 - the room setpoint is reported as J30138 and can be written with the same frame
   shape as the ON/OFF commands: ["SEC","1","J30138000000000020"] -> 20 °C;
@@ -18,33 +18,35 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import timedelta
 import logging
+from threading import Lock
 
 from homeassistant.components import persistent_notification
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_HOST
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
-from homeassistant.helpers.event import async_call_later
+from homeassistant.helpers.event import async_call_later, async_track_time_interval
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 
 from .boiler import (
-    BOILER_MAXIMUM_IDS, BOILER_MINIMUM_IDS, BOILER_TARGET_RANGE,
+    BOILER_MAXIMUM_IDS, BOILER_MINIMUM_IDS, BOILER_TARGET_MAX_ID, BOILER_TARGET_MIN_ID,
+    BOILER_TARGET_RANGE,
     COMBUSTION_POWER_VALUES, combustion_power_option, whole_value,
 )
 from .const import (
     DOMAIN, SOCKET_TIMEOUT, POLL_EXCHANGE_TIMEOUT, COMMAND_EXCHANGE_TIMEOUT,
-    DATA_QUERY, ERROR_QUERY,
+    DATA_QUERY,
     RESULT_ERROR, CONF_MODE, CONF_BOILER_CONTROLS, DEFAULT_BOILER_CONTROLS,
     MODES, MODE_NAMES, MODE_TYPE, ERROR_TYPE,
-    SETPOINT_ID, ROOM_TEMP_ID, BOILER_TARGET_ID, BOILER_WATER_ID, POWER_TYPE,
+    SETPOINT_ID, ROOM_TEMP_ID, BOILER_TARGET_ID, POWER_TYPE,
 )
 from .transport import command_exchange, exchange, is_reading_token, reply_tokens
 
 _LOGGER = logging.getLogger(__name__)
 
-POLL_INTERVAL = timedelta(seconds=120)
-BACKOFF_INTERVAL = timedelta(minutes=5)
+ACTIVE_POLL_INTERVAL = timedelta(seconds=20)
+OFF_POLL_INTERVAL = timedelta(minutes=10)
 FAILURES_BEFORE_UNAVAILABLE = 3      # keep last data for a couple of missed polls
 CONFIRM_DELAY = 25                   # s, re-read after a command
 SETTINGS_READBACK_DELAY = 1.5
@@ -118,7 +120,8 @@ class FourHeatDataUpdateCoordinator(DataUpdateCoordinator):
         self._host = config[CONF_HOST]
         self._mode = False
         self._lock = asyncio.Lock()
-        self._sensor_poll_in_progress = False
+        self._socket_lock = Lock()
+        self._unsub_poll: Callable[[], None] | None = None
         self._confirm_unsub = None
         self._confirmations: dict[str, _ControlConfirmation] = {}
         self._boiler_dial_request: _BoilerDialRequest | None = None
@@ -154,7 +157,7 @@ class FourHeatDataUpdateCoordinator(DataUpdateCoordinator):
 
         super().__init__(
             hass, _LOGGER, config_entry=config_entry, name=DOMAIN,
-            update_interval=POLL_INTERVAL,
+            update_interval=ACTIVE_POLL_INTERVAL,
         )
 
     def stove_device_info(self, title: str):
@@ -169,9 +172,14 @@ class FourHeatDataUpdateCoordinator(DataUpdateCoordinator):
     # ------------------------------------------------------------------ network
     def _exchange(self, payload: bytes, exchange_timeout: float | None = None) -> str:
         """One TCP request/response with the module (runs in the executor)."""
-        if exchange_timeout is None:
-            return command_exchange(self._host, payload)
-        return exchange(self._host, payload, exchange_timeout=exchange_timeout)
+        # The worker may finish after its awaiting task is cancelled. Hold the
+        # socket lock here until the actual connection has been closed.
+        with self._socket_lock:
+            if self._retired:
+                raise OSError("The 4Heat connection is no longer active")
+            if exchange_timeout is None:
+                return command_exchange(self._host, payload)
+            return exchange(self._host, payload, exchange_timeout=exchange_timeout)
 
     async def _send(self, payload: bytes, label: str) -> bool:
         """Send a command, serialized with polling."""
@@ -198,51 +206,40 @@ class FourHeatDataUpdateCoordinator(DataUpdateCoordinator):
         return True
 
     # ------------------------------------------------------------------ polling
-    @property
-    def boiler_water_fast_poll_enabled(self) -> bool:
-        """Use the reported stove mode, not the provisional power or State."""
-        mode, _ = (self.data or {}).get(MODE_TYPE, (None, None))
-        return mode in MODE_NAMES and mode != 0
+    @callback
+    def _schedule_refresh(self) -> None:
+        """Keep a fixed polling cadence independent of response time."""
+        if self._unsub_poll is None and not self._retired and not (
+            self.config_entry and self.config_entry.pref_disable_polling
+        ):
+            self._unsub_poll = async_track_time_interval(
+                self.hass, self._async_poll_tick, self.update_interval, cancel_on_shutdown=True,
+            )
 
-    async def async_read_boiler_water(
-        self, *, wait_for_lock: bool = False,
-    ) -> tuple[int, str] | None:
-        """Read only the water temperature from a read-only bulk reply."""
-        if self._lock.locked() and not wait_for_lock:
-            return None
-        try:
-            async with self._lock:
-                if self._retired or not self.boiler_water_fast_poll_enabled:
-                    return None
-                self._sensor_poll_in_progress = True
-                try:
-                    async with asyncio.timeout(SOCKET_TIMEOUT + 5):
-                        reply = await self.hass.async_add_executor_job(
-                            self._exchange, DATA_QUERY, POLL_EXCHANGE_TIMEOUT,
-                        )
-                finally:
-                    self._sensor_poll_in_progress = False
-        except (OSError, UnicodeError) as err:
-            raise UpdateFailed(f"Cannot read Boiler water: {err}") from err
-        tokens = reply_tokens(reply)
-        water_tokens = [token for token in tokens if token[1:6] == BOILER_WATER_ID]
-        complete = reply.strip().startswith("[") and reply.rstrip().endswith("]")
-        _LOGGER.debug(
-            "4heat: Boiler water raw tokens: %s (complete frame: %s)",
-            water_tokens, complete,
-        )
-        if not complete or tokens[0] in ("", RESULT_ERROR):
-            raise UpdateFailed("Incomplete or rejected Boiler water reply")
-        readings = [
-            (int(token[7:]), token[0])
-            for token in water_tokens
-            if token[0] in ("I", "J") and is_reading_token(token)
-        ]
-        if not readings or readings[0][0] < 0:
-            raise UpdateFailed("No usable Boiler water reading in the reply")
-        if any(value != readings[0][0] for value, _ in readings):
-            raise UpdateFailed("Conflicting Boiler water readings in the reply")
-        return readings[0]
+    @callback
+    def _unschedule_refresh(self) -> None:
+        if self._unsub_poll is not None:
+            self._unsub_poll()
+            self._unsub_poll = None
+        super()._unschedule_refresh()
+
+    async def _async_poll_tick(self, _now) -> None:
+        if self._unsub_poll is not None and not self.hass.is_stopping and not self._lock.locked():
+            await self.async_refresh()
+
+    def _update_poll_interval(self, fresh_readings: dict) -> None:
+        """Switch the timer only when a response actually reports a new cadence."""
+        mode = fresh_readings.get(MODE_TYPE)
+        if mode is None or mode[1] not in ("I", "J"):
+            return
+        interval = OFF_POLL_INTERVAL if mode[0] == 0 else ACTIVE_POLL_INTERVAL
+        if interval == self.update_interval:
+            return
+        self.update_interval = interval
+        if self._unsub_poll is not None:
+            self._unsub_poll()
+            self._unsub_poll = None
+            self._schedule_refresh()
 
     async def _async_update_data(self) -> dict:
         """Fetch data from 4heat."""
@@ -252,30 +249,29 @@ class FourHeatDataUpdateCoordinator(DataUpdateCoordinator):
             if not items or items[0] == "":
                 raise UpdateFailed("Empty answer from the 4heat module")
             if items[0] == RESULT_ERROR:
-                items = reply_tokens(self._exchange(ERROR_QUERY, POLL_EXCHANGE_TIMEOUT))
-                if items[0] in ("", RESULT_ERROR):
-                    raise UpdateFailed("No usable reply from the 4heat fallback query")
-            readings = {}
-            for item in items:
-                if len(item) > 3:
-                    try:
-                        readings[item[1:6]] = [int(item[7:]), item[0]]
-                    except ValueError:
-                        _LOGGER.debug("4heat: cannot parse %s", item)
+                raise UpdateFailed("The 4Heat module rejected the SEL request")
+            readings = {
+                item[1:6]: [int(item[7:]), item[0]]
+                for item in items[2:]
+                if is_reading_token(item)
+            }
+            if not readings:
+                raise UpdateFailed("No usable readings from the 4Heat module")
             return readings
 
-        if self._lock.locked() and not self._sensor_poll_in_progress:
-            # A command is being sent: do not open a second connection.
+        if self._lock.locked():
+            # A poll or command is already in progress.
             if self.last_successful_data is None:
                 raise UpdateFailed("4heat exchange already in progress")
             return self.last_successful_data
 
-        due = {
-            control_id for control_id, pending in self._confirmations.items()
-            if pending.readback_due
-        }
+        due = set()
         try:
             async with self._lock:
+                due = {
+                    control_id for control_id, pending in self._confirmations.items()
+                    if pending.readback_due
+                }
                 async with asyncio.timeout(SOCKET_TIMEOUT + 5):
                     fresh_readings = await self.hass.async_add_executor_job(_read_current_reply)
                 self._fresh_readings = fresh_readings
@@ -283,7 +279,6 @@ class FourHeatDataUpdateCoordinator(DataUpdateCoordinator):
             for control_id in due:
                 self._finish_control_confirmation(control_id)
             self._fresh_readings = {}
-            self.update_interval = BACKOFF_INTERVAL
             self.failures += 1
             if self.last_successful_data is None or self.failures >= FAILURES_BEFORE_UNAVAILABLE:
                 self.last_successful_data = None
@@ -296,7 +291,11 @@ class FourHeatDataUpdateCoordinator(DataUpdateCoordinator):
         self.last_successful_data = data
         self.failures = 0
         self.last_ok = dt_util.now()
-        self.update_interval = POLL_INTERVAL
+        self._update_poll_interval(fresh_readings)
+        self._apply_control_readings(fresh_readings, due)
+        return data
+
+    def _apply_control_readings(self, fresh_readings: dict, due: set[str]) -> None:
         for control_id, pending in list(self._confirmations.items()):
             reading = fresh_readings.get(control_id)
             if pending.startup_acknowledged and reading is not None and reading[0] in MODE_NAMES:
@@ -314,7 +313,6 @@ class FourHeatDataUpdateCoordinator(DataUpdateCoordinator):
                         f"Requested **{requested}**, but the stove reports **{reported}**. "
                         "The control has been updated to match the stove.",
                     )
-        return data
 
     def _check_room_probe(self, data: dict) -> None:
         """Detect the internal probe fallback and keep trusted values meanwhile."""
@@ -421,6 +419,7 @@ class FourHeatDataUpdateCoordinator(DataUpdateCoordinator):
     async def async_shutdown(self) -> None:
         """Cancel this stove's delayed command refresh before retiring it."""
         self._retired = True
+        self._unschedule_refresh()
         self._boiler_dial_request = None
         if self._confirm_unsub:
             self._confirm_unsub()
@@ -428,6 +427,13 @@ class FourHeatDataUpdateCoordinator(DataUpdateCoordinator):
         for control_id in list(self._confirmations):
             self._finish_control_confirmation(control_id)
         await super().async_shutdown()
+        if self._socket_lock.locked():
+            await self.hass.async_add_executor_job(self._wait_for_socket_close)
+
+    def _wait_for_socket_close(self) -> None:
+        # A reload must not start a new coordinator while this socket is open.
+        with self._socket_lock:
+            pass
 
     # ------------------------------------------------------------------ commands
     async def async_turn_on(self) -> bool:
@@ -503,16 +509,28 @@ class FourHeatDataUpdateCoordinator(DataUpdateCoordinator):
             target = (self.data or {}).get(BOILER_TARGET_ID)
         if target is not None and target[1] != "B":
             return None
+        return self.boiler_target_limits
 
+    @property
+    def boiler_target_limits(self) -> tuple[int, int] | None:
+        """Read the gauge limits, falling back to legacy limits if absent."""
         low, high = BOILER_TARGET_RANGE
-        for reading_id in BOILER_MINIMUM_IDS:
-            reading = self._fresh_readings.get(reading_id)
-            if reading and reading[0] > 0:
-                low = max(low, reading[0])
-        for reading_id in BOILER_MAXIMUM_IDS:
-            reading = self._fresh_readings.get(reading_id)
-            if reading and reading[0] > 0:
-                high = min(high, reading[0])
+        minimum = self._fresh_readings.get(BOILER_TARGET_MIN_ID)
+        if minimum and minimum[1] == "B" and minimum[0] > 0:
+            low = minimum[0]
+        else:
+            for reading_id in BOILER_MINIMUM_IDS:
+                reading = self._fresh_readings.get(reading_id)
+                if reading and reading[0] > 0:
+                    low = max(low, reading[0])
+        maximum = self._fresh_readings.get(BOILER_TARGET_MAX_ID)
+        if maximum and maximum[1] == "B" and maximum[0] > 0:
+            high = maximum[0]
+        else:
+            for reading_id in BOILER_MAXIMUM_IDS:
+                reading = self._fresh_readings.get(reading_id)
+                if reading and reading[0] > 0:
+                    high = min(high, reading[0])
         return (low, high) if low <= high else None
 
     @property

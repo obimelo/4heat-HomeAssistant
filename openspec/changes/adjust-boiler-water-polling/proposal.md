@@ -2,6 +2,11 @@
 
 ## Why
 
+The original plan below was superseded after a live `SEL` reply showed valid
+boiler water while the stove was off, even though its individual read timed out.
+The [module communication delta](specs/module-communication/spec.md) describes
+the current shared poll and its state-dependent interval.
+
 Boiler water temperature needs a regular update while the stove is running and a quicker retry when a read fails. Persistent failures should trigger a fresh connection attempt without changing other entities' polling.
 
 ## What Changes

@@ -45,6 +45,25 @@ async def test_initial_refresh_failure_leaves_entry_for_home_assistant_to_retry(
 
 
 @pytest.mark.asyncio
+async def test_existing_profiled_stove_uses_sel_on_first_refresh(tmp_path):
+    hass = HomeAssistant(str(tmp_path))
+    hass.config_entries = SimpleNamespace(
+        async_forward_entry_setups=AsyncMock(), async_unload_platforms=AsyncMock(return_value=True),
+    )
+    entry = _entry("configured-before-profiles")
+    entry.data["read_profile"] = "SYEVO0000562"
+    await integration.async_setup(hass, {})
+    exchange = Mock(return_value='["SEL","2","J30001000000000000","J30017000000000021"]')
+    with patch.object(coordinator_module.FourHeatDataUpdateCoordinator, "_exchange", exchange):
+        assert await integration.async_setup_entry(hass, entry)
+    exchange.assert_called_once_with(const.DATA_QUERY, const.POLL_EXCHANGE_TIMEOUT)
+    instance = hass.data[const.DOMAIN][entry.entry_id][const.DATA_COORDINATOR]
+    assert instance.data[const.BOILER_WATER_ID] == [21, "J"]
+    assert instance.update_interval == coordinator_module.OFF_POLL_INTERVAL
+    assert await integration.async_unload_entry(hass, entry)
+
+
+@pytest.mark.asyncio
 async def test_reload_and_unload_are_entry_scoped(tmp_path):
     """Unload the original platforms and cancel just that stove's timer."""
     hass = HomeAssistant(str(tmp_path))

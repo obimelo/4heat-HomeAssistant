@@ -3,7 +3,11 @@
 import socket
 from time import monotonic, sleep
 
-from .const import COMMAND_EXCHANGE_TIMEOUT, SOCKET_BUFFER, SOCKET_TIMEOUT, TCP_PORT
+from .const import (
+    COMMAND_EXCHANGE_TIMEOUT, POLL_REPLY_LIMIT, SOCKET_BUFFER, SOCKET_TIMEOUT, TCP_PORT,
+)
+
+_SEND_DELAY = 0.5
 
 
 def _remaining_timeout(deadline: float) -> float:
@@ -25,13 +29,43 @@ def exchange(host: str, payload: bytes, *, exchange_timeout: float | None = None
 
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.settimeout(connect_timeout)
-        sock.connect((host, TCP_PORT))
-        if deadline is not None:
+        try:
+            sock.connect((host, TCP_PORT))
+        except TimeoutError as err:
+            raise TimeoutError("Timed out connecting to 4Heat on TCP port 80") from err
+        try:
+            if deadline is not None:
+                sleep(_SEND_DELAY)
+                sock.settimeout(_remaining_timeout(deadline))
+            sock.sendall(payload)
+        except TimeoutError as err:
+            raise TimeoutError("Timed out sending the request to 4Heat") from err
+        if deadline is None:
+            return sock.recv(SOCKET_BUFFER).decode()
+        return _receive_poll_reply(sock, deadline)
+
+
+def _receive_poll_reply(sock: socket.socket, deadline: float) -> str:
+    """Read the whole bracketed frame even when TCP splits it across receives."""
+    reply = bytearray()
+    while len(reply) < POLL_REPLY_LIMIT:
+        try:
             sock.settimeout(_remaining_timeout(deadline))
-        sock.sendall(payload)
-        if deadline is not None:
-            sock.settimeout(_remaining_timeout(deadline))
-        return sock.recv(SOCKET_BUFFER).decode()
+            chunk = sock.recv(POLL_REPLY_LIMIT - len(reply))
+        except TimeoutError as err:
+            raise TimeoutError(
+                f"Timed out waiting for the 4Heat reply ({len(reply)} bytes received)"
+            ) from err
+        if not chunk:
+            raise OSError(
+                f"4Heat closed the connection with an incomplete reply ({len(reply)} bytes received)"
+            )
+        reply.extend(chunk)
+        if reply.rstrip().endswith(b"]"):
+            if not reply.lstrip().startswith(b"["):
+                raise OSError("Invalid 4Heat poll reply")
+            return reply.decode()
+    raise OSError("4Heat poll reply exceeded its size limit")
 
 
 def command_exchange(host: str, payload: bytes) -> str:
@@ -51,7 +85,7 @@ def command_exchange(host: str, payload: bytes) -> str:
                 connection_error = err
                 continue
 
-            sleep(0.5)
+            sleep(_SEND_DELAY)
             sock.settimeout(_remaining_timeout(deadline))
             sock.sendall(payload)
             sock.settimeout(_remaining_timeout(deadline))

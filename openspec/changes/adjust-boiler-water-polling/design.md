@@ -1,5 +1,10 @@
 # Design
 
+The design below records the original independent poll. The current design
+uses only `SEL` for telemetry, skips busy ticks, and replaces the polling timer
+when the reported state changes the interval. The boiler dial and guarded
+writes both use the limits reported in the bulk reply.
+
 ## Context
 
 `FourHeatBoilerWater` uses a separate Home Assistant coordinator for fast reads and the bulk coordinator for stove mode and fallback temperature. Both use the same TCP exchange lock. The transport closes each socket when its request finishes, including on failure.

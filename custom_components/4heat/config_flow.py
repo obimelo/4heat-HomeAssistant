@@ -14,7 +14,7 @@ from .const import (
     DATA_QUERY,
     DEFAULT_BOILER_CONTROLS,
     DOMAIN,
-    ERROR_QUERY,
+    POLL_EXCHANGE_TIMEOUT,
     RESULT_ERROR,
 )
 from .transport import exchange, is_reading_token, reply_tokens
@@ -48,15 +48,13 @@ class FourHeatConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     def _check_host(host: str) -> list[str]:
         """Return reported reading tokens, or an empty list if the probe fails."""
         try:
-            tokens = reply_tokens(exchange(host, DATA_QUERY))
-            if tokens[0] == RESULT_ERROR:
-                tokens = reply_tokens(exchange(host, ERROR_QUERY))
+            tokens = reply_tokens(exchange(host, DATA_QUERY, exchange_timeout=POLL_EXCHANGE_TIMEOUT))
         except (OSError, UnicodeError) as err:
             _LOGGER.debug("Could not read stove at %s: %s", host, err)
             return []
         if tokens[0] == RESULT_ERROR:
             return []
-        return [token for token in tokens if is_reading_token(token)]
+        return [token for token in tokens[2:] if is_reading_token(token)]
 
     async def async_step_user(self, user_input=None):
         """Set up a stove only after a successful probe."""

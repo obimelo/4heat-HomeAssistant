@@ -92,159 +92,118 @@ async def test_state_shows_check_up_only_after_acknowledged_start_from_off(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("reply", "error"),
-    [
-        ('["SEC","1","J30017000000000059', "Incomplete"),
-        ('["SEC","2","I30017000000000059","J30017000000000063"]', "Conflicting"),
-    ],
-)
-async def test_fast_boiler_water_rejects_unreliable_replies(coordinator, monkeypatch, reply, error):
-    coordinator.async_set_updated_data({const.MODE_TYPE: [5, "J"]})
-    monkeypatch.setattr(coordinator, "_exchange", Mock(return_value=reply))
-    with pytest.raises(coordinator_module.UpdateFailed, match=error):
-        await coordinator.async_read_boiler_water()
+async def test_bulk_poll_timer_skips_a_busy_connection(
+    coordinator, monkeypatch,
+):
+    cancel_timer = Mock()
+    track = Mock(return_value=cancel_timer)
+    monkeypatch.setattr(coordinator_module, "async_track_time_interval", track)
+    exchange = Mock(return_value='["SEL","1","I30017000000000060"]')
+    monkeypatch.setattr(coordinator, "_exchange", exchange)
+    listener = Mock()
+    unsubscribe = coordinator.async_add_listener(listener)
+    try:
+        track.assert_called_once_with(
+            coordinator.hass, coordinator._async_poll_tick, timedelta(seconds=20),
+            cancel_on_shutdown=True,
+        )
+        tick = track.call_args.args[1]
+        async with coordinator._lock:
+            await tick(None)
+        exchange.assert_not_called()
+        listener.assert_not_called()
+        await tick(None)
+        assert coordinator.data[const.BOILER_WATER_ID] == [60, "I"]
+        exchange.assert_called_once_with(const.DATA_QUERY, 4.5)
+        track.assert_called_once()
+    finally:
+        unsubscribe()
+    cancel_timer.assert_called_once()
+    await tick(None)
+    exchange.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_bulk_poll_restarts_timer_only_when_reported_cadence_changes(coordinator, monkeypatch):
+    exchange = Mock(side_effect=[
+        '["SEL","2","J30001000000000000","J30017000000000021"]',
+        '["SEL","2","J30001000000000005","J30017000000000025"]',
+        TimeoutError("no response"),
+        '["SEL","1","J30017000000000026"]',
+        '["SEL","2","J30001000000000000","J30017000000000027"]',
+    ])
+    monkeypatch.setattr(coordinator, "_exchange", exchange)
+    timers = [Mock() for _ in range(3)]
+    track = Mock(side_effect=timers)
+    monkeypatch.setattr(coordinator_module, "async_track_time_interval", track)
+    await coordinator.async_refresh()
+    unsubscribe = coordinator.async_add_listener(Mock())
+    try:
+        assert track.call_args.args[2] == timedelta(minutes=10)
+        tick = track.call_args.args[1]
+        await tick(None)
+        timers[0].assert_called_once()
+        assert track.call_args.args[2] == timedelta(seconds=20)
+        await tick(None)  # Timeout.
+        await tick(None)  # The reply omits state.
+        assert track.call_count == 2
+        assert coordinator.data[const.BOILER_WATER_ID] == [26, "J"]
+        await tick(None)
+        timers[1].assert_called_once()
+        assert track.call_args.args[2] == timedelta(minutes=10)
+        assert coordinator.data[const.BOILER_WATER_ID] == [27, "J"]
+        assert exchange.call_args_list == [call(const.DATA_QUERY, 4.5)] * 5
+    finally:
+        unsubscribe()
+    timers[2].assert_called_once()
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("marker", ["I", "J"])
-async def test_boiler_water_polls_independently_and_retries(coordinator, monkeypatch, caplog, marker):
-    caplog.set_level("DEBUG", logger=coordinator_module.__name__)
-    exchange = Mock(side_effect=[
-        f'["SEC","4","{marker}30001000000000000","{marker}30017000000000060","B20364000000000003","B20199000000000070"]',
-        f'["SEC","1","{marker}30001000000000005"]',
-        f'["SEC","3","{marker}30001000000000000","{marker}30017000000000062","B20364000000000005"]',
-        TimeoutError("timed out"),
-        '["SEC","1","B20364000000000005"]',
-        f'["SEC","3","{marker}30001000000000000","{marker}30017000000000065","B20364000000000001"]',
-        f'["SEC","3","{marker}30001000000000005","{marker}30017000000000066","B20364000000000004"]',
-        f'["SEC","2","{marker}30001000000000000","{marker}30017000000000067"]',
-        f'["SEC","1","{marker}30001000000000005"]',
-    ])
-    monkeypatch.setattr(coordinator, "_exchange", exchange)
-    water = sensor.FourHeatBoilerWater(coordinator, const.BOILER_WATER_ID, "My stove")
-    power = sensor.FourHeatDevice(coordinator, const.POWER_TYPE, "My stove")
-    state = sensor.FourHeatDevice(coordinator, const.MODE_TYPE, "My stove")
-    monkeypatch.setattr(water, "async_write_ha_state", Mock())
-    fast = water._water_coordinator
-    await coordinator.async_refresh()
-    await water.async_added_to_hass()
-    try:
-        assert fast._unsub_refresh is None
-        assert await coordinator.async_read_boiler_water() is None
-        assert exchange.call_count == 1
-        assert water.native_value == 60
-        await coordinator.async_refresh()
-        assert fast._unsub_refresh is not None
-        assert fast.update_interval == timedelta(seconds=30)
-        assert water.native_value == 60
-        await fast.async_refresh()
-        assert f"raw tokens: ['{marker}30017000000000062']" in caplog.text
-        assert (water.native_value, power.native_value, state.native_value) == (62, "P3", "Run")
-        assert coordinator.data[const.BOILER_WATER_ID] == [60, marker]
-        assert coordinator.data[const.BOILER_TARGET_ID] == [70, "B"]
-
-        async with coordinator._lock:
-            await fast.async_refresh()
-        assert exchange.call_count == 3
-        assert fast.update_interval == timedelta(seconds=30)
-        for _ in range(2):
-            await fast.async_refresh()
-            assert not fast.last_update_success
-            assert fast.update_interval == timedelta(seconds=10)
-            assert fast._unsub_refresh is not None
-            assert water.native_value == 60
-            assert coordinator.failures == 0
-
-        await fast.async_refresh()
-        assert (water.native_value, power.native_value, state.native_value) == (65, "P3", "Run")
-        assert fast.update_interval == timedelta(seconds=30)
-        await coordinator.async_refresh()
-        assert (power.native_value, state.native_value) == ("P4", "Run")
-        assert coordinator.update_interval == timedelta(minutes=2)
-        await coordinator.async_refresh()
-        assert fast._unsub_refresh is None
-        assert water.native_value == 67
-        assert await coordinator.async_read_boiler_water() is None
-        await coordinator.async_refresh()
-        assert fast._unsub_refresh is not None
-        assert water.native_value == 67  # Don't reuse the previous run's fast reading.
-        assert [call.args[0] for call in exchange.call_args_list] == [const.DATA_QUERY] * 9
-    finally:
-        water._call_on_remove_callbacks()
-        await fast.async_shutdown()
-
-
-@pytest.mark.asyncio
-async def test_boiler_water_reconnects_after_two_minutes(coordinator, monkeypatch):
-    clock = Mock(return_value=100)
-    monkeypatch.setattr(sensor, "monotonic", clock)
-    monkeypatch.setattr(transport, "monotonic", lambda: 100)
-    sockets = [Mock() for _ in range(4)]
-    for sock in sockets[:3]:
-        sock.recv.side_effect = TimeoutError("simulated timeout")
-    sockets[3].recv.return_value = b'["SEC","1","J30017000000000065"]'
-    connections = [MagicMock() for _ in sockets]
-    for connection, sock in zip(connections, sockets, strict=True):
-        connection.__enter__.return_value = sock
+async def test_split_bulk_replies_update_boiler_water_even_while_off(coordinator, monkeypatch, marker):
+    filler = ",".join(f'"I{reading_id:05d}{0:012d}"' for reading_id in range(31000, 31060))
+    connections = [MagicMock() for _ in range(4)]
+    sockets = [connection.__enter__.return_value for connection in connections]
+    for sock, mode, temperature in zip(sockets[:2], (0, 5), (60, 62), strict=True):
+        reply = (
+            f'["SEL","62",{filler},"I300010000000000{mode:02d}",'
+            f'"{marker}300170000000000{temperature:02d}"]'
+        ).encode()
+        assert reply.index(b"30017") > const.SOCKET_BUFFER
+        sock.recv.side_effect = [reply[:1024], reply[1024:-4], reply[-4:]]
+    sockets[2].recv.side_effect = TimeoutError("simulated timeout")
+    sockets[3].recv.return_value = b'["SEL","2","I30001000000000000","I30017000000000065"]'
     socket_api = Mock(wraps=transport.socket)
     socket_api.socket.side_effect = connections
     socket_api.gethostbyname.return_value = "192.0.2.1"
     monkeypatch.setattr(transport, "socket", socket_api)
 
-    coordinator.async_set_updated_data({const.MODE_TYPE: [5, "J"]})
-    water = sensor.FourHeatBoilerWater(coordinator, const.BOILER_WATER_ID, "My stove")
-    monkeypatch.setattr(water, "async_write_ha_state", Mock())
-    await water.async_added_to_hass()
-    fast = water._water_coordinator
-    try:
-        await fast.async_refresh()
-        assert fast.update_interval == timedelta(seconds=10)
-        assert water._retry_deadline == 220
+    pause = Mock()
+    monkeypatch.setattr(transport, "sleep", pause)
+    water = sensor.FourHeatDevice(coordinator, const.BOILER_WATER_ID, "My stove")
+    state = sensor.FourHeatDevice(coordinator, const.MODE_TYPE, "My stove")
 
-        clock.return_value = 210
-        async with coordinator._lock:
-            await fast.async_refresh()
-        assert socket_api.socket.call_count == 1
-        assert water._retry_deadline == 220
+    for value, mode, interval in (
+        (60, "OFF", timedelta(minutes=10)), (62, "Run", timedelta(seconds=20)),
+        (62, "Run", timedelta(seconds=20)), (65, "OFF", timedelta(minutes=10)),
+    ):
+        await coordinator.async_refresh()
+        assert (water.native_value, state.native_value) == (value, mode)
+        assert coordinator.update_interval == interval
 
-        clock.return_value = 217
-        await fast.async_refresh()
-        assert fast.update_interval == timedelta(seconds=3)
-        assert water._retry_deadline == 220
-
-        clock.return_value = 220
-        async with coordinator._lock:
-            refresh = asyncio.create_task(fast.async_refresh())
-            await asyncio.sleep(0)
-            assert not refresh.done()
-            assert socket_api.socket.call_count == 2
-        await refresh
-
-        assert socket_api.socket.call_count == 3
-        assert water._retry_deadline == 340
-        assert fast.update_interval == timedelta(seconds=10)
-
-        clock.return_value = 230
-        await fast.async_refresh()
-        assert socket_api.socket.call_count == 4
-        for connection, sock in zip(connections, sockets, strict=True):
-            connection.__exit__.assert_called_once()
-            sock.connect.assert_called_once_with(("192.0.2.1", const.TCP_PORT))
-            assert sock.settimeout.call_args_list == [call(4.5)] * 3
-            sock.sendall.assert_called_once_with(const.DATA_QUERY)
-        assert water.native_value == 65
-        assert water._retry_deadline is None
-        assert fast.update_interval == timedelta(seconds=30)
-    finally:
-        water._call_on_remove_callbacks()
-        await fast.async_shutdown()
+    assert socket_api.socket.call_count == 4
+    assert pause.call_args_list == [call(0.5)] * 4
+    for connection, sock in zip(connections, sockets, strict=True):
+        connection.__exit__.assert_called_once()
+        sock.connect.assert_called_once_with(("192.0.2.1", const.TCP_PORT))
+        sock.sendall.assert_called_once_with(const.DATA_QUERY)
 
 
 @pytest.mark.parametrize("after_send", [103, 104.5], ids=["reply", "deadline"])
 def test_poll_socket_uses_one_deadline_and_closes(monkeypatch, after_send):
     clock = Mock(side_effect=[100, 100, 101, after_send])
     monkeypatch.setattr(transport, "monotonic", clock)
+    monkeypatch.setattr(transport, "sleep", Mock())
     connection = MagicMock()
     sock = connection.__enter__.return_value
     sock.recv.return_value = b'["SEL","0"]'
@@ -263,7 +222,7 @@ def test_poll_socket_uses_one_deadline_and_closes(monkeypatch, after_send):
             "simulated.invalid", const.DATA_QUERY, exchange_timeout=4.5,
         ) == '["SEL","0"]'
         assert sock.settimeout.call_args_list == [call(4.5), call(3.5), call(1.5)]
-        sock.recv.assert_called_once_with(const.SOCKET_BUFFER)
+        sock.recv.assert_called_once_with(const.POLL_REPLY_LIMIT)
     connection.__exit__.assert_called_once()
 
 
@@ -304,87 +263,26 @@ def test_command_retries_connect_but_never_replays_a_send(monkeypatch, fails_aft
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stopped_mode", [0, 999, None], ids=["off", "unknown", "removed"])
-@pytest.mark.parametrize("read_fails", [False, True])
-async def test_boiler_water_discards_in_flight_poll_on_stop(
-    coordinator, monkeypatch, stopped_mode, read_fails,
-):
-    coordinator.async_set_updated_data({
-        const.MODE_TYPE: [5, "J"], const.BOILER_WATER_ID: [60, "J"],
-    })
-    water = sensor.FourHeatBoilerWater(coordinator, const.BOILER_WATER_ID, "My stove")
-    monkeypatch.setattr(water, "async_write_ha_state", Mock())
-    read = AsyncMock(side_effect=coordinator_module.UpdateFailed("simulated failure"))
-    monkeypatch.setattr(coordinator, "async_read_boiler_water", read)
-    await water.async_added_to_hass()
-    fast = water._water_coordinator
-
-    read_started = asyncio.Event()
-    finish_read = asyncio.Event()
-
-    async def blocked_read(**kwargs):
-        read_started.set()
-        await finish_read.wait()
-        if read_fails:
-            raise coordinator_module.UpdateFailed("simulated stale failure")
-        return (65, "J")
-
-    try:
-        await fast.async_refresh()
-        assert fast.update_interval == timedelta(seconds=10)
-        read.side_effect = blocked_read
-        refresh = asyncio.create_task(fast.async_refresh())
-        try:
-            await read_started.wait()
-            if stopped_mode is None:
-                water._call_on_remove_callbacks()
-            else:
-                stopped = {**coordinator.data, const.MODE_TYPE: [stopped_mode, "J"]}
-                coordinator.async_set_updated_data(stopped)
-            assert fast._unsub_refresh is None
-            assert water.native_value == 60
-            assert water._retry_deadline is None
-            if stopped_mode is not None:
-                coordinator.async_set_updated_data({**stopped, const.MODE_TYPE: [5, "J"]})
-        finally:
-            finish_read.set()
-            await refresh
-
-        assert fast.last_update_success
-        assert fast.data is None
-        assert water.native_value == 60
-        assert water._retry_deadline is None
-        assert fast.update_interval == timedelta(seconds=30)
-        assert (fast._unsub_refresh is None) == (stopped_mode is None)
-    finally:
-        water._call_on_remove_callbacks()
-        await fast.async_shutdown()
-
-
-@pytest.mark.asyncio
-async def test_fallback_and_skipped_exchange_do_not_use_stale_registers(coordinator, monkeypatch):
+async def test_rejected_sel_and_skipped_exchange_do_not_authorize_stale_registers(coordinator, monkeypatch):
     exchange = Mock(side_effect=[
         '["SEC","1","B20364000000000003"]',
         '["ERR"]',
-        '["SEC","3","I30001000000000000","I30002000000000000","I30017000000000056"]',
     ])
     monkeypatch.setattr(coordinator, "_exchange", exchange)
     await coordinator.async_refresh()
     await coordinator.async_refresh()
 
-    assert coordinator._fresh_readings == {
-        "30001": [0, "I"], "30002": [0, "I"], "30017": [56, "I"],
-    }
+    assert coordinator._fresh_readings == {}
     assert coordinator.data["20364"] == [3, "B"]
     assert exchange.call_args_list == [
-        call(const.DATA_QUERY, 4.5), call(const.DATA_QUERY, 4.5), call(const.ERROR_QUERY, 4.5),
+        call(const.DATA_QUERY, 4.5), call(const.DATA_QUERY, 4.5),
     ]
 
     last_ok = coordinator.last_ok
     async with coordinator._lock:
         await coordinator.async_refresh()
     assert coordinator.last_ok == last_ok
-    assert exchange.call_count == 3
+    assert exchange.call_count == 2
 
 
 @pytest.mark.asyncio

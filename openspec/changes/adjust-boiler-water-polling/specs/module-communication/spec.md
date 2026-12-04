@@ -4,7 +4,7 @@
 
 ### Requirement: Local runtime transport
 
-Each runtime exchange SHALL open a fresh IPv4 TCP socket on port 80, send one frame, and receive up to 1,024 bytes before closing. A poll exchange SHALL have a 4.5-second budget. A command exchange SHALL have a 7-second budget and SHALL retry only a failed connection, never a send. Blocking work SHALL run in an executor. The async guard SHALL allow 15 seconds for polls and 12 seconds for commands, excluding lock wait.
+Each runtime exchange SHALL open a fresh IPv4 TCP socket on port 80. A poll exchange SHALL wait 0.5 seconds after connecting, send one request, and read a complete reply of up to 10,000 bytes within a 4.5-second budget before closing. A command exchange SHALL have a 7-second budget and SHALL retry only a failed connection, never a send. Blocking work SHALL run in an executor.
 
 #### Scenario: Poll executes without blocking Home Assistant
 - GIVEN a ready entry and a fake TCP peer
@@ -17,6 +17,11 @@ Each runtime exchange SHALL open a fresh IPv4 TCP socket on port 80, send one fr
 - WHEN it waits for the reply
 - THEN the receive is limited to the remaining budget and the socket closes if it times out
 
+#### Scenario: Boiler water appears late in a split reply
+- GIVEN the boiler water token follows the first 1,024 bytes of the reply
+- WHEN the full bulk reply arrives over multiple TCP reads within the deadline
+- THEN the boiler water reading is published with the other readings from that reply
+
 #### Scenario: An initial command connection fails
 - GIVEN a command has not yet been sent because its first TCP connection failed or timed out
 - WHEN about 3 seconds have elapsed since the first attempt started
@@ -28,31 +33,40 @@ Each runtime exchange SHALL open a fresh IPv4 TCP socket on port 80, send one fr
 - WHEN the 7-second command exchange budget expires
 - THEN the connection closes without resending the command
 
+### Requirement: Poll health and backoff
+
+The bulk poll SHALL run every 10 minutes when the last reported state is `OFF`, and every 20 seconds otherwise, including startup before state is known. A failed poll SHALL retain the cadence. The first two failures with cached data SHALL return that data; the third failure or any failure without cached data SHALL report a failed update. A successful poll SHALL reset the failure count and record its answer time.
+
+#### Scenario: A poll fails while the stove is off
+- GIVEN the stove is off and the bulk reply includes boiler water
+- WHEN a poll fails and the next scheduled poll succeeds
+- THEN the next scheduled poll still uses the 10-minute interval and publishes the fresh boiler water reading
+
+#### Scenario: The reported mode changes
+- GIVEN a scheduled poll is active
+- WHEN a fresh reply reports a state that changes the cadence
+- THEN the timer is replaced with the interval for that state
+- AND a reply that omits state does not change the interval
+
+### Requirement: Bulk polling and error fallback
+
+Setup, scheduled polling, and control readback SHALL use only `["SEL","0"]` for telemetry. A rejected, empty, or unusable reply SHALL fail the read without a fallback request.
+
+#### Scenario: The stove rejects the bulk request
+- WHEN the stove returns `ERR` to the `SEL` request
+- THEN the exchange follows the poll failure path and no additional request is sent
+
+### Requirement: Poll and command coordination
+
+Runtime polls and commands for one stove SHALL be serialized until each socket closes. A command SHALL wait for the lock. A scheduled bulk poll SHALL skip a busy connection without counting a poll failure. An explicit bulk refresh encountering a busy connection SHALL return the last successful snapshot or fail if no snapshot is cached. Command exchange failures SHALL be reported without changing poll health.
+
+#### Scenario: A poll tick occurs while a command is in progress
+- GIVEN a command holds the exchange lock
+- WHEN a scheduled poll is due
+- THEN the tick is skipped and the current schedule continues
+
+## REMOVED Requirements
+
 ### Requirement: Independent boiler water polling
-
-Boiler water SHALL use the two-minute bulk poll in `OFF` or unknown mode and an independent 30-second read-only `["SEL","0"]` poll otherwise. The independent poll SHALL publish only boiler water and skip exchanges while the shared lock is held. After a read failure it SHALL use bulk data if available and retry every 10 seconds for two minutes, then try a fresh TCP connection if still failing. Success SHALL restore the 30-second interval.
-
-#### Scenario: Boiler water read fails while the stove is on
-- GIVEN the normal poll reports a known non-`OFF` mode
-- WHEN the independent Boiler water read times out
-- THEN the sensor falls back to the normal bulk reading if available and retries after 10 seconds
-- WHEN a retry succeeds
-- THEN the sensor publishes the fresh reading and resumes 30-second polling
-
-#### Scenario: Retries fail for two minutes
-- GIVEN the stove remains in a known non-`OFF` mode and no independent read has succeeded in the two minutes since the first failed read
-- WHEN the window expires
-- THEN the independent poll opens a fresh TCP connection and attempts a read as soon as the shared lock allows, without reloading the integration
-- AND if that read fails, a new two-minute retry window begins
-
-#### Scenario: The stove is turned off during retries
-- GIVEN independent Boiler water retries are active
-- WHEN the normal poll reports `OFF`
-- THEN independent polling and the pending retry window stop and the sensor uses the normal two-minute bulk poll
-
-#### Scenario: The fast snapshot includes additional readings
-- GIVEN the bulk snapshot contains boiler water at 60 °C and a boiler target of 70 °C
-- WHEN the fast snapshot returns boiler water at 61 °C and a target of 75 °C
-- THEN Boiler water shows 61 °C at its publication slot and the target remains 70 °C
-- AND the bulk snapshot and control readbacks are unchanged
-- AND State and Combustion Power continue to use the normal two-minute bulk poll in all modes
+**Reason**: The shared bulk poll now updates Boiler water with the other readings in all stove modes.
+**Migration**: Existing Boiler water entities keep their IDs and receive the shared readings automatically.

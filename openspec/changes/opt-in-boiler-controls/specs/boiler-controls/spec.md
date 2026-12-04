@@ -18,7 +18,7 @@ An opted-in 4Heat entry SHALL expose a Celsius number entity named Boiler water 
 
 ### Requirement: Boiler target limits
 
-The boiler control SHALL accept whole-degree values in the inclusive range 60–80 °C, narrowed by any positive minimum or maximum limits reported in the latest exchange (`20205`/`20206`, `20005`/`20006`). It SHALL reject an out-of-range or fractional target rather than rounding or clamping it. If the constraints do not overlap, the control SHALL remain unavailable for writes.
+The boiler control SHALL use positive `B20365` and `B20366` readings from the latest reply as its inclusive target limits. For a missing or invalid limit, it SHALL fall back on that side to 60–80 °C narrowed by the corresponding legacy limits (`20205`/`20206`, `20005`/`20006`). The gauge and writes SHALL use the same bounds. Fractional and out-of-range values SHALL be rejected. Crossed bounds SHALL prevent writes.
 
 #### Scenario: The stove reports a tighter range
 - GIVEN the stove reports a writable water target and a maximum of 75 °C

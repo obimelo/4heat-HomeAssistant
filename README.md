@@ -44,8 +44,10 @@ BETA * BETA * BETA - Not finished yet - BETA * BETA * BETA
 
 Open **Boiler Target** on the stove's device page to use Home Assistant's
 circular water-temperature dial. It shows the measured **Boiler water**
-temperature and adjusts the target in whole degrees from 60–80 °C, or within
-tighter limits reported by the stove. The dial shows adjustments immediately
+temperature and adjusts the target in whole degrees. The dial uses the stove's
+reported **Minimum boiler target** (`20365`) and **Maximum boiler target**
+(`20366`). If either is absent or invalid, that side uses the existing
+60–80 °C fallback and any legacy limit. The dial shows adjustments immediately
 and sends only the final value after 2 seconds without input. Setting a
 target does not start the stove and is allowed while the stove is confirmed off.
 
@@ -81,16 +83,16 @@ automations that call `select.select_option`, replace `Level 1`–`Level 5` with
 
 ### Connection to the Wi-Fi module
 
-The module's local server saturates easily, so the integration makes only one TCP
-exchange at a time. Each poll request uses a fresh connection with a 4.5-second
-timeout and closes it after the reply or on failure. **State**, **Combustion
-Power**, and the other entities use the normal 2-minute poll. **Boiler water**
-uses the same poll while the stove reports **OFF** or its state is unknown.
-Otherwise, it polls every 30 seconds.
-If a read fails, the sensor uses the bulk reading if available and retries
-every 10 seconds for up to 2 minutes. If none succeeds, it opens a fresh TCP
-connection for another read. A failed recovery read starts a new retry window;
-a successful read restores the 30-second interval.
+The integration reads **Boiler water**, **State**, **Combustion Power**, and the
+other reported values together with one `["SEL","0"]` request. It polls every
+**10 minutes** while the most recently reported stove state is `OFF`, and
+every **20 seconds** otherwise. Until a state is reported it uses the
+20-second interval. Each poll opens a fresh connection, waits
+0.5 seconds after connecting, and reads the full reply, including replies split
+across TCP reads. It closes the connection after the reply or on failure; each
+exchange has a 4.5-second deadline. A busy connection skips the current tick,
+and failed polls retry on the same schedule. Controls request an extra readback
+after a write. Read and command connections for a stove do not overlap.
 
 Control commands use a separate TCP exchange. An initial connection failure
 can be retried once, about 3 seconds after the first attempt started. After

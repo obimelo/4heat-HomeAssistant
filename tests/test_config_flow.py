@@ -25,9 +25,9 @@ def make_flow(tmp_path, entries=()):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("reply", ["", '["SEC","0"]', '["not","a","stove","reply"]'])
+@pytest.mark.parametrize("reply", ["", '["ERR"]', '["SEL","0"]', '["not","a","stove","reply"]'])
 async def test_setup_rejects_empty_or_malformed_reply_and_clears_retry_error(tmp_path, monkeypatch, reply):
-    exchange = Mock(side_effect=[reply, '[ "SEC", "1", "B20364000000000003" ]'])
+    exchange = Mock(side_effect=[reply, '[ "SEL", "1", "B20364000000000003" ]'])
     monkeypatch.setattr(config_flow, "exchange", exchange)
     flow = make_flow(tmp_path)
 
@@ -45,7 +45,7 @@ async def test_setup_rejects_empty_or_malformed_reply_and_clears_retry_error(tmp
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", [ConnectionRefusedError(), TimeoutError(), b"\xff"])
+@pytest.mark.parametrize("failure", [ConnectionRefusedError(), TimeoutError(), b'["SEL","\xff"]'])
 async def test_socket_failure_is_translated_and_connection_is_closed(tmp_path, monkeypatch, failure):
     factory = MagicMock()
     socket = factory.return_value.__enter__.return_value
@@ -53,33 +53,36 @@ async def test_socket_failure_is_translated_and_connection_is_closed(tmp_path, m
         socket.connect.side_effect = failure
     else:
         socket.recv.return_value = failure
-    monkeypatch.setattr(transport, "socket", Mock(wraps=transport.socket, socket=factory))
+    socket_api = Mock(wraps=transport.socket, socket=factory)
+    socket_api.gethostbyname.return_value = "192.0.2.1"
+    monkeypatch.setattr(transport, "socket", socket_api)
+    monkeypatch.setattr(transport, "sleep", Mock())
 
     result = await make_flow(tmp_path).async_step_user(INPUT)
     assert result["errors"] == {CONF_HOST: "cannot_connect"}
-    socket.connect.assert_called_once_with((HOST, const.TCP_PORT))
+    socket.connect.assert_called_once_with(("192.0.2.1", const.TCP_PORT))
     factory.return_value.__exit__.assert_called_once()
 
 
 @pytest.mark.asyncio
-async def test_import_uses_only_the_fixed_fallback_on_err(tmp_path, monkeypatch):
-    exchange = Mock(side_effect=['["ERR"]', '["SEC","1","I30001000000000000"]'])
+async def test_import_preserves_sensor_tokens_from_sel(tmp_path, monkeypatch):
+    exchange = Mock(return_value='["SEL","2","J30001000000000000","J30017000000000021"]')
     monkeypatch.setattr(config_flow, "exchange", exchange)
     result = await make_flow(tmp_path).async_step_import(INPUT)
-    assert result["data"][CONF_MONITORED_CONDITIONS] == ["I30001000000000000"]
-    assert [call.args for call in exchange.call_args_list] == [
-        (HOST, const.DATA_QUERY), (HOST, const.ERROR_QUERY),
+    assert result["data"][CONF_MONITORED_CONDITIONS] == [
+        "J30001000000000000", "J30017000000000021",
     ]
+    exchange.assert_called_once_with(HOST, const.DATA_QUERY, exchange_timeout=4.5)
 
 
 @pytest.mark.asyncio
-async def test_invalid_fallback_is_rejected_without_retrying(tmp_path, monkeypatch):
-    exchange = Mock(side_effect=['["ERR"]', '["SEC","1","B2036400000000000x"]'])
+async def test_rejected_sel_does_not_send_a_fallback_request(tmp_path, monkeypatch):
+    exchange = Mock(return_value='["ERR"]')
     monkeypatch.setattr(config_flow, "exchange", exchange)
     assert (await make_flow(tmp_path).async_step_user(INPUT))["errors"] == {
         CONF_HOST: "cannot_connect",
     }
-    assert exchange.call_count == 2
+    exchange.assert_called_once_with(HOST, const.DATA_QUERY, exchange_timeout=4.5)
 
 
 @pytest.mark.asyncio

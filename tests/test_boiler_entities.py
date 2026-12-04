@@ -202,9 +202,11 @@ async def test_boiler_dial_shows_water_and_sets_only_the_boiler_target_while_off
     hass.data[const.DOMAIN] = {instance.stove_id: {const.DATA_COORDINATOR: instance}}
     entry = SimpleNamespace(entry_id=instance.stove_id, title="My stove")
     exchange = Mock(side_effect=[
-        '["SEC","4","I30001000000000000","I30017000000000061","B20199000000000063","B20206000000000075"]',
+        '["SEL","6","J30001000000000000","J30017000000000061","B20199000000000063",'
+        '"B20365000000000062","B20366000000000075","B20206000000000065"]',
         '["SEC","0"]',
-        '["SEC","3","I30001000000000000","I30017000000000062","B20199000000000070"]',
+        '["SEL","5","J30001000000000000","J30017000000000062","B20199000000000070",'
+        '"B20365000000000064","B20366000000000072"]',
     ])
     monkeypatch.setattr(instance, "_exchange", exchange)
     added = []
@@ -220,12 +222,12 @@ async def test_boiler_dial_shows_water_and_sets_only_the_boiler_target_while_off
         assert dial.supported_features == WaterHeaterEntityFeature.TARGET_TEMPERATURE
         assert dial.available and dial.state == STATE_OFF
         assert (dial.capability_attributes["min_temp"], dial.capability_attributes["max_temp"]) == (
-            display(60), display(75),
+            display(62), display(75),
         )
         assert dial.capability_attributes["target_temp_step"] == (1.8 if fahrenheit else 1)
         assert dial.state_attributes["current_temperature"] == display(61)
         assert dial.state_attributes["temperature"] == display(63)
-        for invalid in (75.5, 76, 59):
+        for invalid in (75.5, 76, 61):
             with pytest.raises(ServiceValidationError):
                 await dial.async_set_temperature(**{ATTR_TEMPERATURE: invalid})
         # The frontend can select 158.4 °F; Core converts it before calling the entity.
@@ -238,6 +240,9 @@ async def test_boiler_dial_shows_water_and_sets_only_the_boiler_target_while_off
         await instance.async_refresh()
         assert instance.data[const.BOILER_TARGET_ID] == [70, "B"]
         assert dial.state_attributes["current_temperature"] == display(62)
+        assert (dial.capability_attributes["min_temp"], dial.capability_attributes["max_temp"]) == (
+            display(64), display(72),
+        )
         assert dial.state == STATE_OFF
         assert [call.args[0] for call in exchange.call_args_list] == [
             const.DATA_QUERY, b'["SEC","1","B20199000000000070"]', const.DATA_QUERY,

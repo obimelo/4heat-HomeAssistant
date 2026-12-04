@@ -4,7 +4,7 @@
 
 ### Requirement: User-configured entry
 
-The UI flow SHALL accept a display name, host and legacy command mode, initially `Stove`, `192.168.0.0`, and `false`. For a new host it SHALL probe with `["SEL","0"]` over TCP port 80 off the event loop. It SHALL require at least one valid reading, using only the fixed error fallback if the bulk reply is `ERR`. On success it SHALL use the name as the title and save the host, mode and valid reading tokens as monitored conditions. On failure it SHALL show `cannot_connect` on the host field.
+The UI flow SHALL accept a display name, host and legacy command mode, initially `Stove`, `192.168.0.0`, and `false`. For a new host it SHALL probe with `["SEL","0"]` over TCP port 80 off the event loop. It SHALL require at least one valid reading. On success it SHALL use the name as the title and save the host, mode and valid reading tokens as monitored conditions. On failure it SHALL show `cannot_connect` on the host field.
 
 #### Scenario: Successful UI setup
 - GIVEN `192.168.1.20` is not configured
@@ -18,8 +18,7 @@ The UI flow SHALL accept a display name, host and legacy command mode, initially
 - THEN the form shows `cannot_connect` without creating an entry
 - AND a retry with a usable reply can complete setup
 
-#### Scenario: Probe falls back after an error
-- GIVEN the initial query receives `ERR`
-- WHEN the fixed fallback query returns a valid reading
-- THEN the entry is created using the fallback reading inventory
-- AND no other query is sent
+#### Scenario: The probe receives an error
+- WHEN the `SEL` probe receives `ERR`
+- THEN the form shows `cannot_connect`
+- AND no fallback query is sent

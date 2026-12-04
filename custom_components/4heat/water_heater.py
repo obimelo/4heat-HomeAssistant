@@ -63,11 +63,11 @@ class FourHeatBoilerDial(CoordinatorEntity, WaterHeaterEntity):
 
     @property
     def min_temp(self) -> float:
-        return (self.coordinator.boiler_target_range or BOILER_TARGET_RANGE)[0]
+        return (self.coordinator.boiler_target_limits or BOILER_TARGET_RANGE)[0]
 
     @property
     def max_temp(self) -> float:
-        return (self.coordinator.boiler_target_range or BOILER_TARGET_RANGE)[1]
+        return (self.coordinator.boiler_target_limits or BOILER_TARGET_RANGE)[1]
 
     @property
     def target_temperature_step(self) -> float:
